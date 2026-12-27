@@ -18,6 +18,7 @@ import { ProjectTable } from "../project/project.sql"
 import { Storage } from "@/storage/storage"
 import { Log } from "../util/log"
 import { MessageV2 } from "./message-v2"
+import { History } from "./history"
 import { Instance } from "../project/instance"
 import { SessionPrompt } from "./prompt"
 import { fn } from "@/util/fn"
@@ -249,9 +250,11 @@ export namespace Session {
       })
       const msgs = await messages({ sessionID: input.sessionID })
       const idMap = new Map<string, string>()
+      const pause = History.budget()
 
       for (const msg of msgs) {
         if (input.messageID && msg.info.id >= input.messageID) break
+        await pause()
         const newID = Identifier.ascending("message")
         idMap.set(msg.info.id, newID)
 
@@ -526,8 +529,7 @@ export namespace Session {
     }),
     async (input) => {
       const result = [] as MessageV2.WithParts[]
-      for await (const msg of MessageV2.stream(input.sessionID)) {
-        if (input.limit && result.length >= input.limit) break
+      for await (const msg of MessageV2.stream(input.sessionID, { limit: input.limit })) {
         result.push(msg)
       }
       result.reverse()

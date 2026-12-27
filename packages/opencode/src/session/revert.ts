@@ -10,6 +10,7 @@ import { Storage } from "@/storage/storage"
 import { Bus } from "../bus"
 import { SessionPrompt } from "./prompt"
 import { SessionSummary } from "./summary"
+import { History } from "./history"
 
 export namespace SessionRevert {
   const log = Log.create({ service: "session.revert" })
@@ -29,7 +30,9 @@ export namespace SessionRevert {
 
     let revert: Session.Info["revert"]
     const patches: Snapshot.Patch[] = []
+    const pause = History.budget()
     for (const msg of all) {
+      await pause()
       if (msg.info.role === "user") lastUser = msg.info
       const remaining = []
       for (const part of msg.parts) {
@@ -112,7 +115,9 @@ export namespace SessionRevert {
       }
       remove.push(msg)
     }
+    const pause = History.budget()
     for (const msg of remove) {
+      await pause()
       Database.use((db) => db.delete(MessageTable).where(eq(MessageTable.id, msg.info.id)).run())
       await Bus.publish(MessageV2.Event.Removed, { sessionID: sessionID, messageID: msg.info.id })
     }

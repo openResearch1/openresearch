@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm"
 import { sqliteTable, text, integer, index, primaryKey } from "drizzle-orm/sqlite-core"
 import { ProjectTable } from "../project/project.sql"
 import type { MessageV2 } from "./message-v2"
@@ -50,7 +51,16 @@ export const MessageTable = sqliteTable(
     ...Timestamps,
     data: text({ mode: "json" }).notNull().$type<InfoData>(),
   },
-  (table) => [index("message_session_idx").on(table.session_id)],
+  (table) => [
+    index("message_session_idx").on(table.session_id),
+    index("message_session_time_id_idx").on(table.session_id, table.time_created, table.id),
+    index("message_session_parent_time_id_idx").on(
+      table.session_id,
+      sql`json_extract(data, '$.parentID')`,
+      table.time_created,
+      table.id,
+    ),
+  ],
 )
 
 export const PartTable = sqliteTable(

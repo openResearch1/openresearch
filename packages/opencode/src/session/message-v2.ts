@@ -14,6 +14,7 @@ import { Snapshot } from "@/snapshot"
 import { fn } from "@/util/fn"
 import { Database, eq, desc, inArray } from "@/storage/db"
 import { MessageTable, PartTable } from "./session.sql"
+import { History } from "./history"
 import { ProviderTransform } from "@/provider/transform"
 import { STATUS_CODES } from "http"
 import { Storage } from "@/storage/storage"
@@ -818,18 +819,20 @@ export namespace MessageV2 {
     )
   }
 
-  export const stream = fn(Identifier.schema("session"), async function* (sessionID) {
-    const size = 50
-    let offset = 0
-    while (true) {
+  export async function* stream(sessionID: string, opts: { limit?: number; signal?: AbortSignal } = {}) {
+    Identifier.schema("session").parse(sessionID)
+    const pause = History.budget()
+    let cursor: History.Cursor | undefined
+    let remaining = opts.limit ? Math.ceil(opts.limit) : Infinity
+    while (remaining > 0 && !opts.signal?.aborted) {
+      const size = Math.min(50, remaining)
       const rows = Database.use((db) =>
         db
           .select()
           .from(MessageTable)
-          .where(eq(MessageTable.session_id, sessionID))
+          .where(History.range(sessionID, cursor))
           .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
           .limit(size)
-          .offset(offset)
           .all(),
       )
       if (rows.length === 0) break
@@ -866,10 +869,12 @@ export namespace MessageV2 {
         }
       }
 
-      offset += rows.length
-      if (rows.length < size) break
+      remaining -= rows.length
+      if (rows.length < size || remaining === 0) break
+      cursor = rows.at(-1)!
+      await pause()
     }
-  })
+  }
 
   export const parts = fn(Identifier.schema("message"), async (message_id) => {
     const rows = Database.use((db) =>

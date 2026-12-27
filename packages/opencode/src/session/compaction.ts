@@ -5,6 +5,9 @@ import { Identifier } from "../id/id"
 import { Instance } from "../project/instance"
 import { Provider } from "../provider/provider"
 import { MessageV2 } from "./message-v2"
+import { History } from "./history"
+import { PartTable } from "./session.sql"
+import { Database, and, eq } from "../storage/db"
 import z from "zod"
 import { Token } from "../util/token"
 import { Log } from "../util/log"
@@ -59,14 +62,12 @@ export namespace SessionCompaction {
     const config = await Config.get()
     if (config.compaction?.prune === false) return
     log.info("pruning")
-    const msgs = await Session.messages({ sessionID: input.sessionID })
     let total = 0
     let pruned = 0
-    const toPrune = []
+    const ids: string[] = []
     let turns = 0
 
-    loop: for (let msgIndex = msgs.length - 1; msgIndex >= 0; msgIndex--) {
-      const msg = msgs[msgIndex]
+    loop: for await (const msg of MessageV2.stream(input.sessionID)) {
       if (msg.info.role === "user") turns++
       if (turns < 2) continue
       if (msg.info.role === "assistant" && msg.info.summary) break loop
@@ -81,20 +82,30 @@ export namespace SessionCompaction {
             total += estimate
             if (total > PRUNE_PROTECT) {
               pruned += estimate
-              toPrune.push(part)
+              ids.push(part.id)
             }
           }
       }
     }
     log.info("found", { pruned, total })
     if (pruned > PRUNE_MINIMUM) {
-      for (const part of toPrune) {
-        if (part.state.status === "completed") {
-          part.state.time.compacted = Date.now()
-          await Session.updatePart(part)
-        }
+      const pause = History.budget()
+      let count = 0
+      for (const id of ids) {
+        await pause()
+        // Don't retain large tool outputs across pages or restore a part removed while yielding.
+        const row = Database.use((db) =>
+          db.select().from(PartTable).where(and(eq(PartTable.id, id), eq(PartTable.session_id, input.sessionID))).get(),
+        )
+        if (!row) continue
+        const part = { ...row.data, id, sessionID: row.session_id, messageID: row.message_id } as MessageV2.Part
+        if (part.type !== "tool" || part.state.status !== "completed" || part.state.time.compacted) continue
+        if (PRUNE_PROTECTED_TOOLS.includes(part.tool)) continue
+        part.state.time.compacted = Date.now()
+        await Session.updatePart(part)
+        count++
       }
-      log.info("pruned", { count: toPrune.length })
+      log.info("pruned", { count })
     }
   }
 

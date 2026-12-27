@@ -45,29 +45,50 @@ describe("loadRootSessionsWithFallback", () => {
     expect(calls).toEqual([{ directory: "dir", roots: true, limit: 10 }])
   })
 
-  test("falls back to full roots query on limited-query failure", async () => {
+  test("does not treat a server-default page as a full fetch after a limited-query failure", async () => {
     const calls: Array<{ directory: string; roots: true; limit?: number }> = []
-
-    const result = await loadRootSessionsWithFallback({
+    const state = { failed: true }
+    const input = {
       directory: "dir",
-      limit: 25,
-      list: async (query) => {
+      limit: 10000,
+      list: async (query: { directory: string; roots: true; limit?: number }) => {
         calls.push(query)
-        if (query.limit) throw new Error("unsupported")
-        return { data: [] }
+        if (query.limit && state.failed) throw new Error("temporarily unavailable")
+        return {
+          data: Array.from({ length: 100 }, (_, index) => ({
+            id: `session-${index}`,
+            slug: `session-${index}`,
+            projectID: "project",
+            directory: "dir",
+            title: "Session",
+            version: "1",
+            time: { created: 1, updated: 1 },
+          })),
+        }
       },
-    })
+    }
 
-    expect(result.data).toEqual([])
-    expect(result.limited).toBe(false)
+    await expect(loadRootSessionsWithFallback(input)).rejects.toThrow("temporarily unavailable")
+    expect(calls).toEqual([{ directory: "dir", roots: true, limit: 10000 }])
+    state.failed = false
+    const result = await loadRootSessionsWithFallback(input)
+    expect(result.data).toHaveLength(100)
+    expect(result.limit).toBe(10000)
+    expect(result.limited).toBe(true)
     expect(calls).toEqual([
-      { directory: "dir", roots: true, limit: 25 },
-      { directory: "dir", roots: true },
+      { directory: "dir", roots: true, limit: 10000 },
+      { directory: "dir", roots: true, limit: 10000 },
     ])
   })
 })
 
 describe("estimateRootSessionTotal", () => {
+  test("uses raw saturation when archived sessions occupy a full response", () => {
+    expect(estimateRootSessionTotal({ count: 2, rawCount: 10, limit: 10, limited: true })).toBe(3)
+    expect(estimateRootSessionTotal({ count: 0, rawCount: 10, limit: 10, limited: true })).toBe(1)
+    expect(estimateRootSessionTotal({ count: 2, rawCount: 9, limit: 10, limited: true })).toBe(2)
+    expect(estimateRootSessionTotal({ count: 2, rawCount: 10, limit: 10, limited: false })).toBe(2)
+  })
   test("keeps exact total for full fetches", () => {
     expect(estimateRootSessionTotal({ count: 42, limit: 10, limited: false })).toBe(42)
   })
