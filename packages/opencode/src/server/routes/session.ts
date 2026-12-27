@@ -8,6 +8,7 @@ import { SessionPrompt } from "../../session/prompt"
 import { SessionCompaction } from "../../session/compaction"
 import { SessionRevert } from "../../session/revert"
 import { SessionStatus } from "@/session/status"
+import { SessionSteering } from "@/session/steering"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "../../session/todo"
 import { Workflow } from "../../workflow"
@@ -841,6 +842,10 @@ export const SessionRoutes = lazy(() =>
           204: {
             description: "Prompt accepted",
           },
+          409: {
+            description: "The target run is no longer accepting instructions",
+            content: { "application/json": { schema: resolver(z.object({ message: z.string() })) } },
+          },
           ...errors(400, 404),
         },
       }),
@@ -850,10 +855,22 @@ export const SessionRoutes = lazy(() =>
           sessionID: z.string().meta({ description: "Session ID" }),
         }),
       ),
-      validator("json", SessionPrompt.PromptInput.omit({ sessionID: true })),
+      validator(
+        "json",
+        SessionPrompt.PromptInput.omit({ sessionID: true }).extend({ steering: SessionSteering.Target.optional() }),
+      ),
       async (c) => {
         const sessionID = c.req.valid("param").sessionID
         const body = c.req.valid("json")
+        if (body.steering) {
+          if (!body.parts.length || body.parts.some((part) => part.type === "subtask" || part.type === "collab_return")) {
+            return c.json({ message: "Expected a user instruction" }, 400)
+          }
+          if (!SessionPrompt.steer(sessionID, body.steering, body)) {
+            return c.json({ message: "The target run is no longer accepting instructions" }, 409)
+          }
+          return c.body(null, 204)
+        }
         const control = await import("@/research/session-control").then((mod) => mod.ResearchSessionControl)
         c.status(204)
         c.header("Content-Type", "application/json")

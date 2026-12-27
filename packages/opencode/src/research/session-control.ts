@@ -3,6 +3,7 @@ import { Collab } from "@/collab"
 import { CollabAutoWake } from "@/collab/auto-wake"
 import { CollabMessage } from "@/collab/message"
 import { CollabRuntime } from "@/collab/runtime"
+import { CollabControl } from "@/collab/control"
 import { SessionOwnership } from "@/session/ownership"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionStatus } from "@/session/status"
@@ -49,9 +50,9 @@ export namespace ResearchSessionControl {
 
   export function assertHuman(sessionID: string) {
     const kind = domain(sessionID)
-    if (!kind) return
     const node = CollabAgentNode.loadBySessionId(sessionID)
     if (!node) return
+    if (!kind) return
     if (kind === "Experiment") {
       if (node.initiator === "human" && node.status === "waiting_interaction") return
       if (!node.parent_agent_id || !CollabAgentNode.isActive(node.status)) return
@@ -101,6 +102,9 @@ export namespace ResearchSessionControl {
     if (!release) throw new BusyError(sessionID, domain(sessionID))
     try {
       if (opts?.restart) Collab.restart(sessionID)
+      const node = CollabAgentNode.loadBySessionId(sessionID)
+      if (node?.parent_agent_id && (node.status === "blocked_on_children" || CollabControl.paused(node)) && node.initiator === "agent" && !domain(sessionID))
+        throw new Error("Delegated run is asleep; send a steering instruction instead")
       assertHuman(sessionID)
       const lost = () => SessionPrompt.cancel(sessionID)
       release.signal.addEventListener("abort", lost, { once: true })

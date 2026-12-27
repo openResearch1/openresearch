@@ -30,6 +30,7 @@ Keep the watch `running` across recoverable failures. Use `finished` for support
 - Before spawning environment setup, commit local changes, call `experiment_code_sync`, and pass the exact returned `remoteCodePath` with `expId`, `remoteServerId`, and `envKey`. Never spawn environment setup for unsynced code.
 - Spawn at most one long-running child per turn, as required by `spawn_agent`. After its callback, launch the next independent child if needed.
 - Save child agent IDs, do not poll, and consume `child_done` or `child_failed`. Resume a blocked child with `resume_agent`; do not spawn a replacement.
+- Use `steer_agent` to adjust running direct children; reserve `resume_agent` for interaction requests or new work after completion. Report material findings or non-blocking decisions to the delegating Atom via `report_parent`. Steering does not terminate remote jobs.
 - Pass `expId`, `remoteServerId`, `resourceRoot`, and one related unresolved `resources` batch to `experiment_resource_prepare`. Each resource must include its key, type, source or candidates, target/prepared path when known, preparation, verification, runtime argument, and reason for preparation.
 - Keep sync, launch, monitoring, result interpretation, summary writing, and the final conclusion in this agent.
 

@@ -12,29 +12,17 @@ import { CollabLoop } from "./loop"
 import { CollabRuntime } from "./runtime"
 import { CollabEvent } from "./events"
 import { CollabDelivery } from "./delivery"
+import { CollabInbox } from "./inbox"
+import { CollabControl } from "./control"
+import { CollabProgressHook } from "./progress-hook"
 import {
-  buildChildDonePart,
-  buildChildFailedPart,
-  buildChildProgressPart,
-  buildChildWaitingPart,
   buildRemoteTaskTerminalPart,
   buildScheduledTaskDuePart,
   finalizeParts,
   matchParts,
   type PromptPartDraft,
 } from "./return-parts"
-import type {
-  AgentError,
-  AgentInfo,
-  CancelPayload,
-  ChildDonePayload,
-  ChildFailedPayload,
-  ChildProgressPayload,
-  ChildWaitingPayload,
-  RemoteTaskTerminalPayload,
-  ScheduledTaskDuePayload,
-  UserInputPayload,
-} from "./types"
+import type { AgentError, AgentInfo, RemoteTaskTerminalPayload, ScheduledTaskDuePayload } from "./types"
 import { WAKE_MESSAGE_KINDS } from "./types"
 
 export namespace CollabAutoWake {
@@ -103,9 +91,42 @@ export namespace CollabAutoWake {
         }
       })
 
-      return { inflight, turns, unsubMsg, unsubIdle, unsubAgent }
+      // Bus is process-local. Repair missed notifications after a cross-process write or a crash.
+      const scan = setInterval(() => {
+        if (!enabled) return
+        for (const node of CollabAgentNode.loadActiveByProject(Instance.project.id, true)) {
+          if (
+            node.spec.policy?.supervision?.notify_on_stall &&
+            node.status === "running" &&
+            node.parent_agent_id &&
+            Date.now() - node.time_updated > 120000 &&
+            !CollabControl.paused(node)
+          ) {
+            const last = CollabMessage.list(node.id, {
+              progress: true,
+              run: node.run_id ?? undefined,
+              sent: true,
+              limit: 1,
+              latest: true,
+            })[0]
+            if (!last || Date.now() - last.time_created > 120000)
+              CollabProgressHook.report(node, {
+                kind: "stall",
+                text: "No completed step for two minutes. Check current activity before intervening.",
+                request: `stall:${last?.id ?? node.time_started}`,
+              })
+          }
+          if (CollabRuntime.has(node.id) || inflight.has(node.session_id) || SessionOwnership.current(node.session_id))
+            continue
+          if (!CollabMessage.hasOutstandingWakeMsg(node.id) && !CollabMessage.hasOutstandingDirect(node.id)) continue
+          void tryDriveById(node.id, inflight).catch((error) => log.warn("inbox rescan failed", { error }))
+        }
+      }, 15000)
+      scan.unref?.()
+      return { inflight, turns, unsubMsg, unsubIdle, unsubAgent, scan }
     },
     async (s) => {
+      clearInterval(s.scan)
       s.unsubMsg()
       s.unsubIdle()
       s.unsubAgent()
@@ -232,12 +253,11 @@ export namespace CollabAutoWake {
 
   async function maybeDriveDirect(node: AgentInfo, inflight: Set<string>) {
     if (CollabAgentNode.isStopped(node)) return
+    if (CollabControl.paused(node)) return
+    if (CollabRuntime.has(node.id)) return
     if (inflight.has(node.session_id)) return
     if (SessionStatus.get(node.session_id).type === "busy") {
-      if (
-        CollabMessage.hasOutstandingDirect(node.id) ||
-        CollabMessage.hasOutstandingWakeMsg(node.id)
-      ) {
+      if (CollabMessage.hasOutstandingDirect(node.id) || CollabMessage.hasOutstandingWakeMsg(node.id)) {
         CollabRuntime.schedule(node.id, 1000, () => void tryDriveById(node.id, inflight))
       }
       return
@@ -268,7 +288,7 @@ export namespace CollabAutoWake {
       for (let i = 0; i < MAX_DRIVE_ITERATIONS; i++) {
         if (SessionStatus.get(node.session_id).type === "busy") return
         if (!CollabMessage.hasPendingDirect(node.id)) return
-        await driveDirect(node.id, release.signal)
+        await driveDirect(node.id, release.signal, release.valid)
       }
       log.warn("maybeDriveDirect hit MAX_DRIVE_ITERATIONS cap", { agentId: node.id })
     } finally {
@@ -276,10 +296,7 @@ export namespace CollabAutoWake {
       untrack()
       release.signal.removeEventListener("abort", lost)
       release()
-      if (
-        CollabMessage.hasOutstandingDirect(node.id) ||
-        CollabMessage.hasOutstandingWakeMsg(node.id)
-      ) {
+      if (CollabMessage.hasOutstandingDirect(node.id) || CollabMessage.hasOutstandingWakeMsg(node.id)) {
         CollabRuntime.schedule(node.id, 1000, () => void tryDriveById(node.id, inflight))
       }
       if (!node.parent_agent_id && node.root_agent_id === node.id) {
@@ -291,7 +308,8 @@ export namespace CollabAutoWake {
     }
   }
 
-  async function driveDirect(agentId: string, abort: AbortSignal) {
+  // The caller already owns the session, whether running a collab loop or a standalone wake.
+  export async function driveDirect(agentId: string, abort: AbortSignal, valid: () => boolean) {
     if (driveTurnOverride) {
       await driveTurnOverride(agentId)
       if (abort.aborted) {
@@ -314,11 +332,15 @@ export namespace CollabAutoWake {
       const delivery = (msgs[0].payload_json as { deliveryMessageId?: unknown }).deliveryMessageId
       const messageID = typeof delivery === "string" ? delivery : undefined
       const root = CollabAgentNode.load(node.root_agent_id)
-      if (abort.aborted) throw new Error("Session ownership lost during direct delivery")
+      const check = () => {
+        if (abort.aborted || !valid()) throw new Error("Session ownership lost during direct delivery")
+      }
+      check()
       const turn = await CollabDelivery.deliver({
         node,
         msgs,
         messageID,
+        check,
         match: (msg) => matchParts(msg.parts, drafts),
         prompt: (id) =>
           SessionPrompt.prompt({
@@ -330,8 +352,9 @@ export namespace CollabAutoWake {
             parts: drafts,
           }),
       })
-      if (abort.aborted) throw new Error("Session ownership lost during direct delivery")
-      if (!(await CollabDelivery.delivered(turn.result, node, turn.messageID))) {
+      const delivered = await CollabDelivery.delivered(turn.result, node, turn.messageID)
+      check()
+      if (!delivered) {
         throw new Error("Direct callback did not produce its assistant turn")
       }
       CollabMessage.ack(msgs)
@@ -345,26 +368,24 @@ export namespace CollabAutoWake {
         return
       }
       CollabMessage.retry(msgs, false)
-      if (err instanceof CollabDelivery.ClaimChanged || err instanceof CollabDelivery.Stale) return
-      const fresh = CollabAgentNode.tryLoad(agentId)
-      if (fresh && !CollabAgentNode.isStopped(fresh)) {
-        CollabRuntime.schedule(agentId, 1000, () => void tryDriveDirectById(agentId, state().inflight))
-      }
+      if (err instanceof CollabDelivery.ClaimChanged || err instanceof CollabDelivery.Stale) return "retry"
       throw err
     }
   }
 
   function maybeStartLoop(node: AgentInfo) {
     if (CollabRuntime.has(node.id)) return
+    if (CollabControl.paused(node)) return
     if (SessionStatus.get(node.session_id).type === "busy") return
     if (
       node.status === "waiting_interaction" &&
       node.error?.code === "MODEL_UNAVAILABLE" &&
-      !CollabMessage.hasPendingKind(node.id, "user_input")
+      !CollabMessage.hasPendingKind(node.id, "user_input") &&
+      !CollabMessage.hasOutstanding(node.id, "cancel")
     )
       return
     if (
-      !CollabMessage.hasPendingWakeMsg(node.id) &&
+      !CollabMessage.hasOutstandingWakeMsg(node.id) &&
       !(node.initiator === "human" && node.status === "waiting_interaction")
     )
       return
@@ -384,10 +405,7 @@ export namespace CollabAutoWake {
     }
     if (inflight.has(node.session_id)) return
     if (SessionStatus.get(node.session_id).type === "busy") {
-      if (
-        CollabMessage.hasOutstandingWakeMsg(node.id) ||
-        CollabMessage.hasOutstandingDirect(node.id)
-      ) {
+      if (CollabMessage.hasOutstandingWakeMsg(node.id) || CollabMessage.hasOutstandingDirect(node.id)) {
         CollabRuntime.schedule(node.id, 1000, () => void tryDriveById(node.id, inflight))
       }
       return
@@ -444,10 +462,7 @@ export namespace CollabAutoWake {
       untrack()
       release.signal.removeEventListener("abort", lost)
       release()
-      if (
-        CollabMessage.hasOutstandingWakeMsg(node.id) ||
-        CollabMessage.hasOutstandingDirect(node.id)
-      ) {
+      if (CollabMessage.hasOutstandingWakeMsg(node.id) || CollabMessage.hasOutstandingDirect(node.id)) {
         CollabRuntime.schedule(node.id, 1000, () => void tryDriveById(node.id, inflight))
       }
       // Signal anyone waiting on this root (e.g. Collab.waitForRootSettled)
@@ -474,55 +489,7 @@ export namespace CollabAutoWake {
     const node = CollabAgentNode.load(agentId)
     const msgs = CollabMessage.drain(agentId)
     try {
-      let cancel: CancelPayload | undefined
-      const returnParts: PromptPartDraft[] = []
-      const progressMsgs: ChildProgressPayload[] = []
-      let failFastTrigger: ChildFailedPayload | undefined
-      let messageID: string | undefined
-
-      for (const m of msgs) {
-        const payload = m.payload_json as unknown
-        const delivery = (payload as { deliveryMessageId?: unknown })?.deliveryMessageId
-        if (!messageID && typeof delivery === "string") messageID = delivery
-        switch (m.kind) {
-          case "cancel":
-            cancel = payload as CancelPayload
-            break
-          case "child_done": {
-            const p = payload as ChildDonePayload
-            returnParts.push(buildChildDonePart(p))
-            break
-          }
-          case "child_failed": {
-            const p = payload as ChildFailedPayload
-            const policy = node.spec.policy?.on_fail ?? "fail_fast"
-            if (policy === "fail_fast" && p.reason !== "canceled") failFastTrigger = p
-            else returnParts.push(buildChildFailedPart(p))
-            break
-          }
-          case "child_waiting": {
-            returnParts.push(buildChildWaitingPart(payload as ChildWaitingPayload))
-            break
-          }
-          case "child_progress":
-            progressMsgs.push(payload as ChildProgressPayload)
-            break
-          case "remote_task_terminal":
-            returnParts.push(buildRemoteTaskTerminalPart(payload as RemoteTaskTerminalPayload))
-            break
-          case "scheduled_task_due":
-            returnParts.push(buildScheduledTaskDuePart(payload as ScheduledTaskDuePayload))
-            break
-          case "user_input": {
-            const input = payload as UserInputPayload
-            messageID = input.messageId ?? messageID
-            returnParts.push({ type: "text", text: input.text })
-            break
-          }
-          case "system":
-            break
-        }
-      }
+      const { cancel, parts: returnParts, failed: failFastTrigger, messageID } = CollabInbox.plan(node, msgs)
 
       if (cancel) {
         const errorInfo: AgentError = { code: "CANCELED", message: cancel.reason }
@@ -617,8 +584,6 @@ export namespace CollabAutoWake {
         return true
       }
 
-      const collapsed = CollabLoop.collapseProgress(progressMsgs, node.spec.policy?.progress_injection ?? "latest")
-      for (const p of collapsed) returnParts.push(buildChildProgressPart(p))
       const parts = finalizeParts(returnParts)
 
       if (returnParts.length === 0) {

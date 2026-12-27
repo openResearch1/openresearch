@@ -32,9 +32,7 @@ export namespace CollabRuntime {
     identity: { runId: string | null; parentId: string | null } = { runId: null, parentId: null },
   ) {
     const s = state()
-    const retry = s.retries.get(agentId)
-    if (retry) clearTimeout(retry)
-    s.retries.delete(agentId)
+    clearTimers(agentId)
     const existing = s.loops.get(agentId)
     if (existing) {
       log.warn("overwriting existing loop entry", { agentId })
@@ -84,9 +82,7 @@ export namespace CollabRuntime {
     const entry = s.loops.get(agentId)
     if (entry) entry.abort.abort()
     s.loops.delete(agentId)
-    const retry = s.retries.get(agentId)
-    if (retry) clearTimeout(retry)
-    s.retries.delete(agentId)
+    clearTimers(agentId)
     return entry?.promise
   }
 
@@ -98,15 +94,27 @@ export namespace CollabRuntime {
     return [...state().loops.keys()]
   }
 
-  export function schedule(agentId: string, delay: number, fn: () => void) {
+  const timers = ["retry", "timeout", "stop"] as const
+
+  function clearTimers(agentId: string) {
+    for (const purpose of timers) {
+      const key = `${purpose}:${agentId}`
+      const timer = state().retries.get(key)
+      if (timer) clearTimeout(timer)
+      state().retries.delete(key)
+    }
+  }
+
+  export function schedule(agentId: string, delay: number, fn: () => void, purpose: (typeof timers)[number] = "retry") {
     const s = state()
-    const existing = s.retries.get(agentId)
+    const key = `${purpose}:${agentId}`
+    const existing = s.retries.get(key)
     if (existing) clearTimeout(existing)
     const timer = setTimeout(() => {
-      s.retries.delete(agentId)
+      s.retries.delete(key)
       fn()
     }, delay)
     timer.unref?.()
-    s.retries.set(agentId, timer)
+    s.retries.set(key, timer)
   }
 }

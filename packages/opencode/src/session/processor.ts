@@ -29,6 +29,11 @@ export namespace SessionProcessor {
     model: Provider.Model
     abort: AbortSignal
     interactive?: boolean
+    checkpoint?: {
+      stream(): { signal: AbortSignal; close(): void }
+      included?(step: string, ids: string[]): void
+    }
+    instructions?: string[]
     retry?: {
       count: number
       deadline: number
@@ -80,15 +85,21 @@ export namespace SessionProcessor {
         const shouldBreak = (await Config.get()).experimental?.continue_loop_on_deny !== true
         snapshot = await Snapshot.track()
         while (true) {
+          const steering = input.checkpoint?.stream()
+          let currentText: MessageV2.TextPart | undefined
+          const reasoningMap: Record<string, MessageV2.ReasoningPart> = {}
           try {
-            let currentText: MessageV2.TextPart | undefined
-            let reasoningMap: Record<string, MessageV2.ReasoningPart> = {}
-            const stream = await LLM.stream(streamInput)
+            steering?.signal.throwIfAborted()
+            const stream = await LLM.stream(
+              steering ? { ...streamInput, abort: AbortSignal.any([input.abort, steering.signal]) } : streamInput,
+            )
 
             for await (const value of stream.fullStream) {
               input.abort.throwIfAborted()
+              steering?.signal.throwIfAborted()
               switch (value.type) {
                 case "start":
+                  input.checkpoint?.included?.(input.assistantMessage.id, input.instructions ?? [])
                   SessionStatus.set(input.sessionID, { type: "busy" })
                   break
 
@@ -378,46 +389,62 @@ export namespace SessionProcessor {
               if (needsCompaction) break
             }
           } catch (e: any) {
-            log.error("process", {
-              error: e,
-              stack: JSON.stringify(e.stack),
-            })
-            const error = MessageV2.fromError(e, { providerID: input.model.providerID })
-            if (MessageV2.ContextOverflowError.isInstance(error)) {
-              needsCompaction = true
-              Bus.publish(Session.Event.Error, {
-                sessionID: input.sessionID,
-                error,
+            if (!steering?.signal.aborted || input.abort.aborted) {
+              log.error("process", {
+                error: e,
+                stack: JSON.stringify(e.stack),
               })
-            } else {
-              const retry = SessionRetry.retryable(error)
-              const delay = Math.min(
-                SessionRetry.delay(attempt + 1, error.name === "APIError" ? error : undefined),
-                input.retry?.delay ?? Infinity,
-              )
-              const allowed =
-                retry !== undefined &&
-                (!input.retry || (attempt < input.retry.count && Date.now() + delay <= input.retry.deadline))
-              if (allowed) {
-                attempt++
-                SessionStatus.set(input.sessionID, {
-                  type: "retry",
-                  attempt,
-                  message: retry,
-                  next: Date.now() + delay,
-                })
-                await SessionRetry.sleep(delay, input.abort).catch(() => {})
-                if (!input.abort.aborted) continue
-                blocked = true
-                SessionStatus.set(input.sessionID, { type: "idle" })
-              }
-              if (!blocked) {
-                input.assistantMessage.error = error
+              const error = MessageV2.fromError(e, { providerID: input.model.providerID })
+              if (MessageV2.ContextOverflowError.isInstance(error)) {
+                needsCompaction = true
                 Bus.publish(Session.Event.Error, {
-                  sessionID: input.assistantMessage.sessionID,
-                  error: input.assistantMessage.error,
+                  sessionID: input.sessionID,
+                  error,
                 })
-                SessionStatus.set(input.sessionID, { type: "idle" })
+              } else {
+                const retry = SessionRetry.retryable(error)
+                const delay = Math.min(
+                  SessionRetry.delay(attempt + 1, error.name === "APIError" ? error : undefined),
+                  input.retry?.delay ?? Infinity,
+                )
+                const allowed =
+                  retry !== undefined &&
+                  (!input.retry || (attempt < input.retry.count && Date.now() + delay <= input.retry.deadline))
+                if (allowed) {
+                  attempt++
+                  SessionStatus.set(input.sessionID, {
+                    type: "retry",
+                    attempt,
+                    message: retry,
+                    next: Date.now() + delay,
+                  })
+                  await SessionRetry.sleep(
+                    delay,
+                    steering ? AbortSignal.any([input.abort, steering.signal]) : input.abort,
+                  ).catch(() => {})
+                  if (!input.abort.aborted && !steering?.signal.aborted) continue
+                  if (input.abort.aborted) {
+                    blocked = true
+                    SessionStatus.set(input.sessionID, { type: "idle" })
+                  }
+                }
+                if (!blocked && !steering?.signal.aborted) {
+                  input.assistantMessage.error = error
+                  Bus.publish(Session.Event.Error, {
+                    sessionID: input.assistantMessage.sessionID,
+                    error: input.assistantMessage.error,
+                  })
+                  SessionStatus.set(input.sessionID, { type: "idle" })
+                }
+              }
+            }
+          } finally {
+            steering?.close()
+            // Streaming deltas only reach the UI; an interrupted stream never emits text-end.
+            if (steering?.signal.aborted && !input.abort.aborted) {
+              for (const part of [currentText, ...Object.values(reasoningMap)]) {
+                if (!part) continue
+                await Session.updatePart({ ...part, time: { start: part.time?.start ?? Date.now(), end: Date.now() } })
               }
             }
           }

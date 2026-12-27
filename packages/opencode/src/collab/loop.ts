@@ -13,22 +13,18 @@ import { ScheduledTask } from "@/scheduler/scheduled-task"
 import { PermissionNext } from "@/permission/next"
 import { Question } from "@/question"
 import { CollabAgentNode } from "./agent-node"
+import { CollabAutoWake } from "./auto-wake"
 import { CollabMessage } from "./message"
 import { CollabRuntime } from "./runtime"
 import { CollabEvent } from "./events"
 import { CollabSupervisor } from "./supervisor"
 import { CollabDelivery } from "./delivery"
-import {
-  buildChildDonePart,
-  buildChildFailedPart,
-  buildChildProgressPart,
-  buildChildWaitingPart,
-  buildRemoteTaskTerminalPart,
-  buildScheduledTaskDuePart,
-  finalizeParts,
-  matchParts,
-  type PromptPartDraft,
-} from "./return-parts"
+import { CollabCheckpoint } from "./checkpoint"
+import { CollabControl } from "./control"
+import { CollabRun } from "./run"
+import { WAKE_MESSAGE_KINDS } from "./types"
+import { CollabInbox } from "./inbox"
+import { finalizeParts, matchParts, type PromptPartDraft } from "./return-parts"
 import type {
   AgentError,
   AgentInfo,
@@ -36,11 +32,7 @@ import type {
   CancelPayload,
   ChildDonePayload,
   ChildFailedPayload,
-  ChildProgressPayload,
   ChildWaitingPayload,
-  ProgressInjection,
-  RemoteTaskTerminalPayload,
-  ScheduledTaskDuePayload,
   UserInputPayload,
 } from "./types"
 
@@ -111,7 +103,8 @@ export namespace CollabLoop {
   GlobalBus.on("event", (e) => {
     if (e.payload.type !== CollabEvent.MessagePosted.type) return
     const props = e.payload.properties as { recipientAgentId?: string; kind?: string }
-    if (!props.recipientAgentId || !isWakeKind(props.kind ?? "")) return
+    const kind = props.kind ?? ""
+    if (!props.recipientAgentId || !(isWakeKind(kind) || CollabMessage.isDirectKind(kind))) return
     for (const wake of [...(waiters.get(props.recipientAgentId) ?? [])]) wake()
   })
 
@@ -124,16 +117,21 @@ export namespace CollabLoop {
     const duration = timeout(node)
     if (duration === undefined) return
     const deadline = (node.time_started ?? node.time_created) + duration
-    CollabRuntime.schedule(node.id, Math.max(deadline - Date.now(), 0), () => {
-      void fail(
-        node.id,
-        {
-          code: "TIMEOUT",
-          message: `Agent exceeded its ${duration}ms timeout.`,
-        },
-        identity,
-      )
-    })
+    CollabRuntime.schedule(
+      node.id,
+      Math.max(deadline - Date.now(), 0),
+      () => {
+        void fail(
+          node.id,
+          {
+            code: "TIMEOUT",
+            message: `Agent exceeded its ${duration}ms timeout.`,
+          },
+          identity,
+        )
+      },
+      "timeout",
+    )
   }
 
   export function watch(agentId: string) {
@@ -193,7 +191,7 @@ export namespace CollabLoop {
     }
   }
 
-  export async function start(agentId: string, expected?: Identity): Promise<void> {
+  export async function start(agentId: string, expected?: Identity, attempt = 0): Promise<void> {
     const node = CollabAgentNode.load(agentId)
     const identity = expected ?? { runId: node.run_id, parentId: node.parent_agent_id }
     if (!matches(node, identity)) return
@@ -202,11 +200,11 @@ export namespace CollabLoop {
     if (session.directory !== Instance.directory) {
       return Instance.provide({
         directory: session.directory,
-        fn: () => start(agentId, identity),
+        fn: () => start(agentId, identity, attempt),
       })
     }
     const current = CollabAgentNode.tryLoad(agentId)
-    if (!current || !matches(current, identity)) return
+    if (!current || !matches(current, identity) || !CollabAgentNode.isActive(current.status)) return
     const duration = timeout(current)
     const deadline = duration === undefined ? undefined : (current.time_started ?? current.time_created) + duration
     if (session.collabPeer && deadline !== undefined && Date.now() >= deadline) {
@@ -218,6 +216,10 @@ export namespace CollabLoop {
         },
         identity,
       )
+      return
+    }
+    if (CollabControl.paused(current)) {
+      if (session.collabPeer && !CollabRuntime.has(agentId)) schedule(current, identity)
       return
     }
     if (CollabRuntime.has(agentId)) {
@@ -233,9 +235,12 @@ export namespace CollabLoop {
     }
     const release = SessionOwnership.claim(node.session_id, "collab")
     if (!release) {
-      CollabRuntime.schedule(agentId, SessionOwnership.retryAfter(node.session_id), () => void start(agentId, identity))
+      CollabRuntime.schedule(agentId, SessionOwnership.retryAfter(node.session_id), () => {
+        void start(agentId, identity, attempt)
+      })
       return
     }
+    if (current.run_id && !CollabRun.get(current.run_id)) CollabRun.record(current)
     CollabMessage.retryProcessing(agentId)
     const abort = new AbortController()
     const peer = session.collabPeer === true
@@ -261,12 +266,17 @@ export namespace CollabLoop {
     deadlineTimer?.unref?.()
     const lost = () => abort.abort()
     release.signal.addEventListener("abort", lost, { once: true })
+    let paused = false
     const promise = (
       expired
         ? Promise.reject(new TurnError({ code: "TIMEOUT", message: "Agent timed out before it could start." }))
-        : runLoop(agentId, identity, abort.signal, release.token, peer)
+        : runLoop(agentId, identity, abort.signal, release, peer)
     )
       .catch(async (err) => {
+        if (err instanceof CollabCheckpoint.Paused) {
+          paused = true
+          return
+        }
         const cause = err instanceof PromptRetry ? err.error : err
         if (!expired && cause instanceof PromptAbort) {
           if (release.valid()) interrupt(agentId, identity)
@@ -300,7 +310,26 @@ export namespace CollabLoop {
       .finally(() => {
         if (deadlineTimer) clearTimeout(deadlineTimer)
         release.signal.removeEventListener("abort", lost)
+        const retry = !abort.signal.aborted && !release.valid()
         release()
+        if (CollabMessage.hasOutstandingDirect(agentId)) {
+          // Let the runtime unregister before handing off to the standalone wake.
+          setTimeout(() => CollabAutoWake.wake(node.session_id), 0).unref?.()
+        }
+        // An expired lease cannot commit. Allow one fresh claim, canceled if a new loop starts.
+        if (retry) {
+          if (attempt > 0) {
+            log.warn("lease lost again; stopping loop", { agentId, runId: identity.runId })
+            return
+          }
+          CollabRuntime.schedule(agentId, 1000, () => {
+            const fresh = CollabAgentNode.tryLoad(agentId)
+            if (!fresh || !matches(fresh, identity) || !CollabAgentNode.isActive(fresh.status)) return
+            if (CollabRuntime.has(agentId) || SessionOwnership.current(fresh.session_id)) return
+            void start(agentId, identity, attempt + 1)
+          })
+          return
+        }
         const timer = setTimeout(() => {
           const fresh = CollabAgentNode.tryLoad(agentId)
           if (!fresh || !matches(fresh, identity) || !CollabAgentNode.isActive(fresh.status)) return
@@ -308,10 +337,12 @@ export namespace CollabLoop {
           if (
             fresh.status === "waiting_interaction" &&
             fresh.error?.code === "MODEL_UNAVAILABLE" &&
-            !CollabMessage.hasPendingKind(agentId, "user_input")
+            !CollabMessage.hasPendingKind(agentId, "user_input") &&
+            !CollabMessage.hasOutstanding(agentId, "cancel")
           )
             return
-          if (!CollabMessage.hasPendingWakeMsg(agentId)) return
+          if (CollabControl.paused(fresh)) return
+          if (!paused && !CollabMessage.hasPendingWakeMsg(agentId)) return
           void start(agentId, identity)
         }, 0)
         timer.unref?.()
@@ -391,8 +422,17 @@ export namespace CollabLoop {
     })
   }
 
-  async function runLoop(agentId: string, identity: Identity, abort: AbortSignal, lease: string, peer: boolean) {
+  async function runLoop(
+    agentId: string,
+    identity: Identity,
+    abort: AbortSignal,
+    owner: SessionOwnership.Lease,
+    peer: boolean,
+  ) {
     log.info("loop.start", { agentId })
+    const lease = owner.token
+    const turn = (node: AgentInfo, input: Parameters<typeof runPromptTurn>[1]) =>
+      CollabCheckpoint.run(node, owner, () => runPromptTurn(node, input, abort))
 
     // Recovery path: if the agent already left `pending`, its initialPrompt
     // has been injected previously and we must NOT replay it on restart —
@@ -420,7 +460,7 @@ export namespace CollabLoop {
 
     let firstTick = true
 
-    while (!abort.aborted) {
+    while (!abort.aborted && owner.valid()) {
       const node = current(agentId, identity)
       if (!node) return
       if (!CollabAgentNode.isActive(node.status)) {
@@ -428,6 +468,7 @@ export namespace CollabLoop {
         return
       }
 
+      if (CollabControl.paused(node)) throw new CollabCheckpoint.Paused()
       const claimed = CollabMessage.drain(agentId)
       const stale = claimed.filter(
         (msg) => (msg.kind === "user_input" || msg.kind === "cancel") && msg.run_id && msg.run_id !== identity.runId,
@@ -437,67 +478,15 @@ export namespace CollabLoop {
       const msgs = filtered.some((msg) => isWakeKind(msg.kind)) ? filtered : []
       if (filtered.length && !msgs.length) CollabMessage.retry(filtered, false)
 
-      let cancel: CancelPayload | undefined
-      const injections: PromptPartDraft[] = []
-      const progressMsgs: ChildProgressPayload[] = []
-      let failFastTrigger: ChildFailedPayload | undefined
-      let sender: UserInputPayload["model"]
-      let messageID: string | undefined
-      let prompt: UserInputPayload["prompt"]
-
-      for (const m of msgs) {
-        const payload = m.payload_json as unknown
-        const delivery = (payload as { deliveryMessageId?: unknown })?.deliveryMessageId
-        if (!messageID && typeof delivery === "string") messageID = delivery
-        switch (m.kind) {
-          case "cancel":
-            cancel = payload as CancelPayload
-            break
-          case "child_done": {
-            injections.push(buildChildDonePart(payload as ChildDonePayload))
-            break
-          }
-          case "child_failed": {
-            const p = payload as ChildFailedPayload
-            const policy = node.spec.policy?.on_fail ?? "fail_fast"
-            if (policy === "fail_fast" && p.reason !== "canceled") {
-              failFastTrigger = p
-            } else {
-              injections.push(buildChildFailedPart(p))
-            }
-            break
-          }
-          case "child_waiting": {
-            injections.push(buildChildWaitingPart(payload as ChildWaitingPayload))
-            break
-          }
-          case "child_progress": {
-            const p = payload as ChildProgressPayload
-            progressMsgs.push(p)
-            break
-          }
-          case "remote_task_terminal": {
-            injections.push(buildRemoteTaskTerminalPart(payload as RemoteTaskTerminalPayload))
-            break
-          }
-          case "scheduled_task_due": {
-            injections.push(buildScheduledTaskDuePart(payload as ScheduledTaskDuePayload))
-            break
-          }
-          case "user_input": {
-            const p = payload as UserInputPayload
-            sender = p.model ?? sender
-            messageID = p.messageId ?? messageID
-            prompt = p.prompt ?? prompt
-            if (p.prompt) break
-            Workflow.autoResume({ sessionID: node.session_id, userMessageID: p.messageId ?? m.id, userMessage: p.text })
-            injections.push({ type: "text", text: p.text })
-            break
-          }
-          case "system":
-            break
-        }
-      }
+      const { cancel, parts: injections, failed: failFastTrigger, user, messageID } = CollabInbox.plan(node, msgs)
+      const sender = user?.model
+      const prompt = user?.prompt
+      if (user && !prompt)
+        Workflow.autoResume({
+          sessionID: node.session_id,
+          userMessageID: user.messageId ?? msgs.at(-1)!.id,
+          userMessage: user.text,
+        })
 
       if (cancel) {
         log.info("loop.cancel", { agentId })
@@ -574,27 +563,24 @@ export namespace CollabLoop {
         return
       }
 
-      const collapsedProgress = collapseProgress(progressMsgs, node.spec.policy?.progress_injection ?? "latest")
-      for (const p of collapsedProgress) injections.push(buildChildProgressPart(p))
-
       if (injections.length > 0 || prompt) {
         if (abort.aborted || !current(agentId, identity)) {
           CollabMessage.retry(msgs, false)
           return
         }
         try {
-          await runPromptTurn(
-            node,
-            {
-              parts: [...(prompt?.parts ?? []), ...finalizeParts(injections)],
-              sender,
-              messageID,
-              prompt,
-              msgs,
-            },
-            abort,
-          )
+          await turn(node, {
+            parts: [...(prompt?.parts ?? []), ...finalizeParts(injections)],
+            sender,
+            messageID,
+            prompt,
+            msgs,
+          })
         } catch (err) {
+          if (err instanceof CollabCheckpoint.Paused) {
+            CollabMessage.retry(msgs, false)
+            throw err
+          }
           if (err instanceof PromptAbort) {
             if (err.delivered) CollabMessage.ack(msgs)
             throw err
@@ -647,7 +633,7 @@ export namespace CollabLoop {
 
       if (firstTick && !hasRunInitialPrompt) {
         if (abort.aborted) return
-        await runPromptTurn(node, { parts: [{ type: "text", text: node.spec.initialPrompt }] }, abort)
+        await turn(node, { parts: [{ type: "text", text: node.spec.initialPrompt }] })
         if (await pauseIfWorkflowWaiting(agentId, identity, abort)) return
         firstTick = false
         hasRunInitialPrompt = true
@@ -656,6 +642,35 @@ export namespace CollabLoop {
 
       const refreshed = current(agentId, identity)
       if (!refreshed) return
+      if (
+        CollabMessage.hasPendingKind(agentId, "parent_instruction") &&
+        !CollabMessage.hasPendingKind(agentId, "cancel")
+      ) {
+        if (await pauseIfWorkflowWaiting(agentId, identity, abort)) return
+        if (!refreshed.run_id || refreshed.initiator !== "agent" || !refreshed.parent_agent_id) {
+          CollabMessage.dropInstructions(agentId)
+          continue
+        }
+        await turn(refreshed, { parts: [], continuation: true })
+        if (await pauseIfWorkflowWaiting(agentId, identity, abort)) return
+        continue
+      }
+      const direct = !refreshed.error && !CollabAgentNode.isStopped(refreshed)
+      if (direct && CollabMessage.hasPendingDirect(agentId)) {
+        if (CollabMessage.hasPendingKind(agentId, "cancel")) continue
+        if (abort.aborted || !owner.valid()) return
+        const lost = () => SessionPrompt.cancel(refreshed.session_id)
+        abort.addEventListener("abort", lost, { once: true })
+        const valid = () => owner.valid() && !!current(agentId, identity)
+        const result = await CollabAutoWake.driveDirect(agentId, abort, valid)
+          .catch((error) => {
+            if (!abort.aborted) log.warn("direct callback failed", { agentId, error })
+            return "retry"
+          })
+          .finally(() => abort.removeEventListener("abort", lost))
+        if (result === "retry" && !abort.aborted && owner.valid()) await Bun.sleep(1000)
+        continue
+      }
       if (
         refreshed.active_children === 0 &&
         !ExperimentRemoteTaskListener.has(refreshed.id, "collab") &&
@@ -675,29 +690,28 @@ export namespace CollabLoop {
           if (await pauseIfWorkflowWaiting(agentId, identity, abort)) return
         }
         if (inst?.status === "running") {
-          await runPromptTurn(
-            refreshed,
-            {
-              parts: [
-                {
-                  type: "text",
-                  text: "Continue the active workflow. Call workflow.next, workflow.wait_interaction, or workflow.fail as appropriate.",
-                },
-              ],
-            },
-            abort,
-          )
+          await turn(refreshed, {
+            parts: [
+              {
+                type: "text",
+                text: "Continue the active workflow. Call workflow.next, workflow.wait_interaction, or workflow.fail as appropriate.",
+              },
+            ],
+          })
           if (await pauseIfWorkflowWaiting(agentId, identity, abort)) return
           firstTick = false
           hasRunInitialPrompt = true
           continue
         }
-        if (await finalizeCompleted(refreshed, identity, abort, lease)) return
-        continue
+        // Only re-enter for work that arrived during summary extraction, never for a rejected commit.
+        if ((await finalizeCompleted(refreshed, identity, abort, owner)) === "work") continue
+        return
       }
 
       CollabAgentNode.transition(agentId, "blocked_on_children", { phase: "awaiting_children" })
-      await waitForInbox(agentId, abort)
+      // The persisted inbox and AutoWake own the next turn. Release the session while asleep.
+      if (CollabAutoWake.isEnabled() && node.parent_agent_id) return
+      await waitForInbox(agentId, abort, direct)
       if (abort.aborted) return
       if (!current(agentId, identity)) return
       CollabAgentNode.transition(agentId, "running", { phase: "main_loop" })
@@ -712,6 +726,7 @@ export namespace CollabLoop {
       messageID?: string
       prompt?: Omit<SessionPrompt.PromptInput, "sessionID">
       msgs?: CollabMessage.Row[]
+      continuation?: boolean
     },
     abort: AbortSignal,
   ) {
@@ -757,7 +772,12 @@ export namespace CollabLoop {
                   : matchParts(msg.parts, input.parts as PromptPartDraft[]),
               prompt: send,
             })
-          : { result: await send(input.messageID), messageID: input.messageID }
+          : {
+              result: input.continuation
+                ? await SessionPrompt.loop({ sessionID: node.session_id })
+                : await send(input.messageID),
+              messageID: input.messageID,
+            }
       const result = turn.result
       if (result?.info.role === "assistant" && MessageV2.AbortedError.isInstance(result.info.error)) {
         throw new PromptAbort(result.info.error.data.message, true)
@@ -781,6 +801,7 @@ export namespace CollabLoop {
     if (!node.parent_agent_id) return false
     const inst = Workflow.latest(node.session_id)
     if (inst?.status !== "waiting_interaction") return false
+    CollabMessage.dropInstructions(agentId)
 
     if (node.initiator === "human") {
       CollabAgentNode.transition(node.id, "waiting_interaction", { phase: "main_loop" })
@@ -819,7 +840,7 @@ export namespace CollabLoop {
     return true
   }
 
-  function waitForInbox(agentId: string, abort: AbortSignal): Promise<void> {
+  function waitForInbox(agentId: string, abort: AbortSignal, direct: boolean): Promise<void> {
     return new Promise<void>((resolve) => {
       let done = false
       const finish = () => {
@@ -836,33 +857,33 @@ export namespace CollabLoop {
       waits.add(finish)
       waiters.set(agentId, waits)
       abort.addEventListener("abort", onAbort)
-      if (CollabMessage.hasPendingWakeMsg(agentId)) finish()
+      if (
+        abort.aborted ||
+        CollabMessage.hasPendingWakeMsg(agentId) ||
+        (direct && CollabMessage.hasPendingDirect(agentId))
+      )
+        finish()
     })
   }
 
   function isWakeKind(kind: string) {
-    return (
-      kind === "child_done" ||
-      kind === "child_failed" ||
-      kind === "child_waiting" ||
-      kind === "remote_task_terminal" ||
-      kind === "scheduled_task_due" ||
-      kind === "cancel" ||
-      kind === "user_input"
-    )
+    return WAKE_MESSAGE_KINDS.some((item) => item === kind)
   }
 
-  async function finalizeCompleted(node: AgentInfo, identity: Identity, abort: AbortSignal, lease: string) {
-    const summary = await extractSessionSummary(node.session_id)
-    if (abort.aborted) return false
+  async function finalizeCompleted(
+    node: AgentInfo,
+    identity: Identity,
+    abort: AbortSignal,
+    owner: SessionOwnership.Lease,
+  ) {
+    const summary = node.initiator === "human" ? null : await extractSessionSummary(node.session_id)
+    if (abort.aborted || !owner.valid()) return
     const fresh = current(node.id, identity)
-    if (!fresh) return false
-    if (!CollabAgentNode.isActive(fresh.status)) return false
-    if (fresh.error) return false
-    if (fresh.active_children > 0) return false
-    if (ExperimentRemoteTaskListener.has(fresh.id, "collab")) return false
-    if (ScheduledTask.has(fresh.id, "collab")) return false
-    if (CollabMessage.hasPendingWakeMsg(fresh.id)) return false
+    if (!fresh || !CollabAgentNode.isActive(fresh.status)) return
+    if (fresh.error || fresh.active_children > 0) return "work"
+    if (ExperimentRemoteTaskListener.has(fresh.id, "collab")) return "work"
+    if (ScheduledTask.has(fresh.id, "collab")) return "work"
+    if (CollabMessage.hasPendingWakeMsg(fresh.id)) return "work"
     const result: AgentResult = { summary: summary ?? undefined }
     const payload: ChildDonePayload = {
       runId: fresh.run_id ?? undefined,
@@ -878,10 +899,10 @@ export namespace CollabLoop {
       phase: "main_loop",
       result,
       timeEnded: Date.now(),
-      leaseToken: lease,
+      leaseToken: owner.token,
       report: fresh.parent_agent_id ? { kind: "child_done", payload } : undefined,
     })
-    if (!done) return false
+    if (!done) return
 
     if (fresh.initiator !== "human") {
       Bus.publish(CollabEvent.AgentCompleted, {
@@ -893,7 +914,6 @@ export namespace CollabLoop {
     const release = current(done.id, identity)
     if (release?.parent_agent_id && release.spec.policy?.detach_on_terminal) CollabAgentNode.release(done.id)
     log.info("completed", { agentId: done.id })
-    return true
   }
 
   async function finalizeFailed(
@@ -925,6 +945,7 @@ export namespace CollabLoop {
       }
     })()
     if (!fresh) return
+    CollabMessage.dropInstructions(node.id)
     if (fresh.active_children > 0) {
       await CollabSupervisor.cancelChildren(fresh.id, cancel ?? { reason: error.message, initiator: "parent" })
       try {
@@ -962,8 +983,6 @@ export namespace CollabLoop {
       report: fresh.parent_agent_id ? { kind: "child_failed", payload } : undefined,
     })
     if (!done) return
-    ExperimentRemoteTaskListener.clear(CollabAgentNode.loadBranch(done.id).map((item) => item.id))
-    ScheduledTask.clear(CollabAgentNode.loadBranch(done.id).map((item) => item.id))
 
     if (fresh.initiator !== "human") {
       Bus.publish(CollabEvent.AgentFailed, {
@@ -1044,8 +1063,6 @@ export namespace CollabLoop {
       report: fresh.parent_agent_id ? { kind: "child_failed", payload } : undefined,
     })
     if (!done) return false
-    ExperimentRemoteTaskListener.clear(CollabAgentNode.loadBranch(done.id).map((item) => item.id))
-    ScheduledTask.clear(CollabAgentNode.loadBranch(done.id).map((item) => item.id))
 
     if (fresh.initiator !== "human") {
       Bus.publish(CollabEvent.AgentFailed, {
@@ -1063,7 +1080,8 @@ export namespace CollabLoop {
 
   async function extractSessionSummary(sessionID: string): Promise<string | null> {
     try {
-      const msgs = await Session.messages({ sessionID })
+      // Bound the fallback for agent reports to one recent page, even on recovery.
+      const msgs = await Session.messages({ sessionID, limit: 32 })
       for (let i = msgs.length - 1; i >= 0; i--) {
         const msg = msgs[i]
         if (msg.info.role !== "assistant") continue
@@ -1105,15 +1123,5 @@ export namespace CollabLoop {
     })
   }
 
-  export function collapseProgress(msgs: ChildProgressPayload[], strategy: ProgressInjection): ChildProgressPayload[] {
-    if (strategy === "none" || msgs.length === 0) return []
-    if (strategy === "all") return msgs
-    // "latest": keep only the latest per child (by turn, fall back to insertion order)
-    const latestByChild = new Map<string, ChildProgressPayload>()
-    for (const m of msgs) {
-      const prev = latestByChild.get(m.childAgentId)
-      if (!prev || m.turn >= prev.turn) latestByChild.set(m.childAgentId, m)
-    }
-    return [...latestByChild.values()]
-  }
+  export const collapseProgress = CollabInbox.collapse
 }

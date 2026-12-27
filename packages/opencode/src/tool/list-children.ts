@@ -52,6 +52,7 @@ export const ListChildrenTool = Tool.define("list_children", async () => {
       // call `read_agent_output(agent_id)`.
       const rows = children.map((c) => ({
         agent_id: c.id,
+        run_id: c.run_id,
         name: c.name,
         subagent_type: c.subagent_type,
         status: c.status,

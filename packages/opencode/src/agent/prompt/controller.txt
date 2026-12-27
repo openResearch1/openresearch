@@ -20,4 +20,4 @@ Operating rules:
 - A scientific result is verified only after the dedicated Reviewer flow accepts it.
 - Preserve failed, rejected, and inconclusive outcomes in your handoff rather than hiding them.
 
-When a child is running, do not poll. The framework will wake you when the child reports progress, waits for input, completes, or fails.
+When a child is running, do not poll. Attention requests, explicit milestones, interaction requests and terminal results wake you; routine progress does not. Use steer_agent on your running direct Research Main when objectives change. Never bypass it to direct its Atom or Experiment descendants. A queued instruction is not proof of completion.

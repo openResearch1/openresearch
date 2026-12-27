@@ -24,6 +24,9 @@ export const collabMsgKinds = [
   "child_failed",
   "child_waiting",
   "child_progress",
+  "child_attention",
+  "child_milestone",
+  "parent_instruction",
   "remote_task_terminal",
   "session_remote_task_terminal",
   "scheduled_task_due",
@@ -48,6 +51,13 @@ type AgentSpecData = {
     progress_injection?: "none" | "latest" | "all"
     summarize?: boolean
     detach_on_terminal?: boolean
+    supervision?: {
+      mode: "passive" | "milestone" | "active"
+      min_interval_ms?: number
+      max_wakes_per_run?: number
+      notify_on_stall?: boolean
+      notify_on_error?: boolean
+    }
   }
   metadata?: Record<string, unknown>
 }
@@ -107,6 +117,12 @@ export const CollabMessageTable = sqliteTable(
       .references(() => CollabAgentTable.id, { onDelete: "cascade" }),
     sender_agent_id: text(),
     run_id: text(),
+    sender_run_id: text(),
+    recipient_run_id: text(),
+    request_id: text(),
+    delivery_id: text(),
+    time_injected: integer(),
+    step_id: text(),
     kind: text().$type<CollabMsgKind>().notNull(),
     payload_json: text({ mode: "json" }).notNull(),
     status: text().$type<CollabMsgStatus>().notNull(),
@@ -116,8 +132,33 @@ export const CollabMessageTable = sqliteTable(
   },
   (t) => [
     index("collab_msg_recipient_pending_idx").on(t.recipient_agent_id, t.status, t.id),
+    index("collab_msg_sender_run_idx").on(t.sender_agent_id, t.run_id, t.kind, t.id),
+    uniqueIndex("collab_msg_request_idx").on(t.recipient_agent_id, t.run_id, t.request_id),
     uniqueIndex("collab_msg_terminal_run_idx")
       .on(t.recipient_agent_id, t.sender_agent_id, t.run_id)
       .where(sql`${t.run_id} is not null and ${t.kind} in ('child_done', 'child_failed')`),
   ],
+)
+
+export const CollabRunTable = sqliteTable(
+  "collab_run",
+  {
+    id: text().primaryKey(),
+    agent_id: text()
+      .notNull()
+      .references(() => CollabAgentTable.id, { onDelete: "cascade" }),
+    parent_agent_id: text().notNull(),
+    parent_run_id: text(),
+    binding: text().$type<"spawned" | "leased" | "attached">().notNull(),
+    initiator: text().$type<"agent" | "human">().notNull(),
+    paused: integer({ mode: "boolean" }).notNull().default(false),
+    status: text().$type<CollabAgentStatus>().notNull(),
+    time_started: integer().notNull(),
+    time_ended: integer(),
+    summary: text(),
+    steps: integer().notNull().default(0),
+    tokens: integer().notNull().default(0),
+    cost: integer().notNull().default(0),
+  },
+  (t) => [index("collab_run_agent_idx").on(t.agent_id, t.time_started)],
 )

@@ -83,6 +83,7 @@ import { SpawnAgentTool } from "./spawn-agent"
 import { ListChildrenTool } from "./list-children"
 import { CancelAgentTool } from "./cancel-agent"
 import { ResumeAgentTool } from "./resume-agent"
+import { DelegateExperimentTool, PauseAgentTool, ReportParentTool, SteerAgentTool } from "./coordination"
 import { ReadAgentOutputTool } from "./read-agent-output"
 import { DelegateAtomTool } from "./delegate-atom"
 import { ScheduledTaskCancelTool, ScheduledTaskCreateTool, ScheduledTaskListTool } from "./scheduled-task"
@@ -226,6 +227,10 @@ export namespace ToolRegistry {
       ListChildrenTool,
       CancelAgentTool,
       ResumeAgentTool,
+      SteerAgentTool,
+      PauseAgentTool,
+      ReportParentTool,
+      DelegateExperimentTool,
       ReadAgentOutputTool,
       DelegateAtomTool,
       ScheduledTaskCreateTool,

@@ -43,15 +43,26 @@ export namespace SessionOwnership {
     })
   }
 
-  export function current(sessionID: string) {
+  export function current(sessionID: string, token?: string) {
     return Database.use(
       (db) =>
         db
           .select({ owner: SessionOwnershipTable.owner })
           .from(SessionOwnershipTable)
-          .where(and(eq(SessionOwnershipTable.session_id, sessionID), gt(SessionOwnershipTable.expires_at, Date.now())))
+          .where(
+            and(
+              eq(SessionOwnershipTable.session_id, sessionID),
+              token === undefined ? undefined : eq(SessionOwnershipTable.token, token),
+              gt(SessionOwnershipTable.expires_at, Date.now()),
+            ),
+          )
           .get()?.owner,
     )
+  }
+
+  export function owns(sessionID: string, owner: Owner) {
+    const entry = state().get(sessionID)
+    return !!entry && current(sessionID, entry.token) === owner
   }
 
   export function claim(sessionID: string, owner: Owner) {
@@ -125,20 +136,7 @@ export namespace SessionOwnership {
     }) as Lease
     release.signal = abort.signal
     release.token = token
-    release.valid = () =>
-      !!Database.use((db) =>
-        db
-          .select({ id: SessionOwnershipTable.session_id })
-          .from(SessionOwnershipTable)
-          .where(
-            and(
-              eq(SessionOwnershipTable.session_id, sessionID),
-              eq(SessionOwnershipTable.token, token),
-              gt(SessionOwnershipTable.expires_at, Date.now()),
-            ),
-          )
-          .get(),
-      )
+    release.valid = () => current(sessionID, token) === owner
     return release
   }
 

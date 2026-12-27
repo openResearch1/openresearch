@@ -4,7 +4,8 @@ import z from "zod"
 import { Collab, CollabAgentNode } from "@/collab"
 import { Instance } from "@/project/instance"
 import { NotFoundError } from "@/storage/db"
-import { AgentInfoSchema, CollabMsgKindSchema, MessageInfoSchema } from "@/collab/types"
+import { AgentInfoSchema, CollabMsgKindSchema, MessageInfoSchema, RunSchema } from "@/collab/types"
+import { CollabRun } from "@/collab/run"
 import { errors } from "../error"
 
 const treeResponseSchema = z
@@ -60,13 +61,32 @@ const stopResponseSchema = z
 const messagesQuerySchema = z.object({
   kind: CollabMsgKindSchema.optional(),
   limit: z.coerce.number().int().positive().max(1000).optional(),
+  before: z.string().optional(),
+  run: z.string().optional(),
 })
+
+const target = z.object({
+  runId: z.string().min(1),
+  parentId: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+})
+const conflict = {
+  409: {
+    description: "Run changed or not controllable",
+    content: { "application/json": { schema: resolver(z.object({ message: z.string() })) } },
+  },
+}
 
 function toMessageInfo(row: ReturnType<typeof Collab.listMessages>[number]) {
   return {
     id: row.id,
     recipient_agent_id: row.recipient_agent_id,
     sender_agent_id: row.sender_agent_id,
+    sender_run_id: row.sender_run_id,
+    recipient_run_id: row.recipient_run_id,
+    delivery_id: row.delivery_id,
+    time_injected: row.time_injected,
+    step_id: row.step_id,
     run_id: row.run_id,
     kind: row.kind,
     payload: row.payload_json,
@@ -188,12 +208,120 @@ export const CollabRoutes = new Hono()
       const agentId = c.req.param("agentId")
       const target = scoped(agentId)
       if (!target) return c.json({ success: false, message: `No agent ${agentId}` }, 404)
-      const { kind, limit } = c.req.valid("query")
-      const rows = Collab.listMessages(agentId, { kind, limit })
+      const rows = Collab.listMessages(agentId, { ...c.req.valid("query"), latest: true })
       return c.json({
         agent_id: agentId,
         messages: rows.map(toMessageInfo),
       })
+    },
+  )
+  .get(
+    "/agent/:agentId/runs",
+    describeRoute({
+      summary: "Recent delegation history, current progress and run controls",
+      operationId: "collab.agent.runs",
+      responses: {
+        200: {
+          description: "Run history",
+          content: {
+            "application/json": {
+              schema: resolver(
+                z.object({
+                  runs: z.array(RunSchema),
+                  progress: MessageInfoSchema.nullable(),
+                }),
+              ),
+            },
+          },
+        },
+        ...errors(404),
+      },
+    }),
+    async (c) => {
+      const agent = scoped(c.req.param("agentId"))
+      if (!agent) throw new NotFoundError({ message: "No agent" })
+      const progress = Collab.listMessages(agent.id, {
+        sent: true,
+        progress: true,
+        run: agent.run_id ?? undefined,
+        limit: 1,
+        latest: true,
+      })[0]
+      return c.json({ runs: CollabRun.list(agent.id), progress: progress ? toMessageInfo(progress) : null })
+    },
+  )
+  .post(
+    "/agent/:agentId/steer",
+    describeRoute({
+      summary: "Queue human guidance for a specific delegated run",
+      operationId: "collab.agent.steer",
+      responses: {
+        200: {
+          description: "Queued",
+          content: {
+            "application/json": {
+              schema: resolver(
+                z.object({
+                  agent_id: z.string(),
+                  run_id: z.string(),
+                  message_id: z.string(),
+                  delivery: z.literal("queued"),
+                  agent_status: z.string(),
+                }),
+              ),
+            },
+          },
+        },
+        ...errors(400, 404),
+        ...conflict,
+      },
+    }),
+    validator(
+      "json",
+      target.extend({
+        message: z.string().trim().min(1).max(16384),
+        priority: z.enum(["normal", "urgent"]).optional(),
+        requestId: z.string().min(1).max(128).optional(),
+      }),
+    ),
+    async (c) => {
+      const agentId = c.req.param("agentId")
+      if (!scoped(agentId)) throw new NotFoundError({ message: "No agent" })
+      const body = c.req.valid("json")
+      try {
+        return c.json(
+          Collab.steer({
+            ...body,
+            source: "human",
+            agentId,
+            requestId: body.requestId ? `human:${body.requestId}` : undefined,
+          }),
+        )
+      } catch (error) {
+        return c.json({ message: error instanceof Error ? error.message : "Steering rejected" }, 409)
+      }
+    },
+  )
+  .post(
+    "/agent/:agentId/pause",
+    describeRoute({
+      summary: "Pause or release a delegated run at a safe checkpoint",
+      operationId: "collab.agent.pause",
+      responses: {
+        200: { description: "Updated run", content: { "application/json": { schema: resolver(RunSchema) } } },
+        ...errors(400, 404),
+        ...conflict,
+      },
+    }),
+    validator("json", target.extend({ paused: z.boolean() })),
+    async (c) => {
+      const agentId = c.req.param("agentId")
+      if (!scoped(agentId)) throw new NotFoundError({ message: "No agent" })
+      try {
+        return c.json(Collab.pause({ ...c.req.valid("json"), source: "human", agentId }))
+      } catch (error) {
+        return c.json({ message: error instanceof Error ? error.message : "Pause rejected" }, 409)
+      }
     },
   )
   .get(

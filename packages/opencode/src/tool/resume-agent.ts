@@ -1,6 +1,7 @@
 import z from "zod"
 import { Collab } from "@/collab"
 import { CollabAgentNode } from "@/collab/agent-node"
+import { CollabControl } from "@/collab/control"
 import { ResearchSessionControl } from "@/research/session-control"
 import { Tool } from "./tool"
 import DESCRIPTION from "./resume-agent.txt"
@@ -8,6 +9,7 @@ import DESCRIPTION from "./resume-agent.txt"
 const parameters = z.object({
   agent_id: z.string().describe("The id of the waiting/completed/failed/canceled peer to resume"),
   prompt: z.string().describe("The new instruction to deliver to the resumed peer"),
+  wait_message_id: z.string().optional().describe("Match the child_waiting interaction when provided"),
 })
 
 export const ResumeAgentTool = Tool.define("resume_agent", async () => {
@@ -61,6 +63,7 @@ export const ResumeAgentTool = Tool.define("resume_agent", async () => {
         }
       }
 
+      const snapshot = target
       await ctx.ask({
         permission: "resume_agent",
         patterns: [params.agent_id],
@@ -73,7 +76,15 @@ export const ResumeAgentTool = Tool.define("resume_agent", async () => {
 
       const caller = Collab.getBySession(ctx.sessionID)
       target = Collab.tryGet(params.agent_id)
-      if (!caller || !target || !Collab.isAncestor(caller.id, target.id)) {
+      if (
+        !caller ||
+        !target ||
+        !Collab.isAncestor(caller.id, target.id) ||
+        target.parent_agent_id !== snapshot.parent_agent_id ||
+        target.run_id !== snapshot.run_id ||
+        CollabAgentNode.generation(target.spec) !== CollabAgentNode.generation(snapshot.spec) ||
+        CollabControl.identity(callerNode) !== CollabControl.identity(caller)
+      ) {
         return {
           title: "resume_agent",
           metadata: mk(false),
@@ -86,10 +97,14 @@ export const ResumeAgentTool = Tool.define("resume_agent", async () => {
         const info = await Collab.resume({
           agentId: params.agent_id,
           prompt: params.prompt,
+          caller: { sessionID: ctx.sessionID, run: CollabControl.identity(caller) },
+          requestId: `resume:${ctx.messageID}:${ctx.callID}`,
+          waitMessageId: params.wait_message_id,
           model:
             current?.providerID && current.id ? { providerID: current.providerID, modelID: current.id } : undefined,
           expectedParentAgentId: target.parent_agent_id,
           expectedRunId: target.run_id,
+          expectedActive: CollabAgentNode.isActive(snapshot.status),
           expectedGeneration: CollabAgentNode.generation(target.spec),
           startParent:
             target.parent_agent_id === caller.id &&
@@ -104,9 +119,10 @@ export const ResumeAgentTool = Tool.define("resume_agent", async () => {
           output: [
             `agent_id: ${info.id}`,
             `session_id: ${info.session_id}`,
+            `run_id: ${info.run_id}`,
             `status: ${info.status}`,
             "",
-            "Queued. You will receive a new `child_done` message when the peer finishes the additional turn.",
+            "Queued. The direct parent receives one final callback per run. Use steer_agent for further adjustments; do not poll.",
           ].join("\n"),
         }
       } catch (err) {

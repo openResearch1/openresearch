@@ -17,6 +17,8 @@ import { CollabSupervisor } from "./supervisor"
 import { CollabProgressHook } from "./progress-hook"
 import { CollabAutoWake } from "./auto-wake"
 import { CollabEvent } from "./events"
+import { CollabControl } from "./control"
+import { Database } from "@/storage/db"
 import { ExperimentRemoteTaskListener } from "@/research/experiment-remote-task-listener"
 import { ScheduledTask } from "@/scheduler/scheduled-task"
 import type { AgentInfo, AgentSpec, CancelPayload, UserInputPayload } from "./types"
@@ -92,18 +94,34 @@ export namespace Collab {
 
     const info = await Promise.resolve()
       .then(() =>
-        CollabAgentNode.create({
-          id: agentId,
-          sessionId: session.id,
-          parentAgentId: parent?.id ?? null,
-          name: input.name,
-          projectId: expectedProjectId,
-          rootAgentId,
-          subagentType: input.subagentType,
-          spec: input.spec,
-          startParent: input.startParent,
-          activeParent: true,
-          parentGeneration: parent ? CollabAgentNode.generation(parent.spec) : undefined,
+        Database.transaction(() => {
+          const node = CollabAgentNode.create({
+            id: agentId,
+            sessionId: session.id,
+            parentAgentId: parent?.id ?? null,
+            name: input.name,
+            projectId: expectedProjectId,
+            rootAgentId,
+            subagentType: input.subagentType,
+            spec: input.spec,
+            startParent: input.startParent,
+            activeParent: true,
+            parentGeneration: parent ? CollabAgentNode.generation(parent.spec) : undefined,
+          })
+          if (parent && node.run_id) {
+            const posted = CollabMessage.post({
+              recipientAgentId: node.id,
+              senderAgentId: parent.id,
+              runId: node.run_id,
+              senderRunId: CollabControl.identity(parent),
+              expectedParentAgentId: parent.id,
+              expectedRunId: node.run_id,
+              kind: "user_input",
+              payload: { text: input.spec.initialPrompt },
+            })
+            if (!posted) throw new Error("Could not persist initial task")
+          }
+          return node
         }),
       )
       .catch(async (err) => {
@@ -177,6 +195,20 @@ export namespace Collab {
     })
   }
 
+  export function steer(input: Parameters<typeof CollabControl.steer>[0]) {
+    CollabAutoWake.ensure()
+    return CollabControl.steer(input)
+  }
+
+  export function pause(input: Parameters<typeof CollabControl.pause>[0]) {
+    CollabAutoWake.ensure()
+    const row = CollabControl.pause(input)
+    if (!row.paused && !CollabRuntime.has(input.agentId)) {
+      void CollabLoop.start(input.agentId, { runId: input.runId, parentId: input.parentId })
+    }
+    return row
+  }
+
   /**
    * Re-open a waiting / completed / failed / canceled agent and deliver a new
    * user instruction to it. The agent resumes in its existing session (history
@@ -191,6 +223,10 @@ export namespace Collab {
     expectedParentAgentId?: string | null
     expectedRunId?: string | null
     expectedGeneration?: number
+    caller?: { sessionID: string; run: string | null }
+    requestId?: string
+    waitMessageId?: string
+    expectedActive?: boolean
     startParent?: "human"
   }): Promise<AgentInfo> {
     CollabProgressHook.ensure()
@@ -209,6 +245,9 @@ export namespace Collab {
     if (node.parent_agent_id && CollabAgentNode.isActive(node.status) && !node.run_id) {
       node = CollabAgentNode.ensureRun(node.id)
     }
+    if (input.expectedActive !== undefined && input.expectedActive !== CollabAgentNode.isActive(node.status))
+      throw new Error("Run changed during resume")
+    if (input.waitMessageId && node.status !== "waiting_interaction") throw new Error("Interaction already ended")
     if (
       ExperimentRemoteTaskListener.has(node.id, "direct") ||
       ScheduledTask.has(node.id, "direct") ||
@@ -217,6 +256,31 @@ export namespace Collab {
       throw new Error(`Cannot resume agent ${node.id}: its human session is waiting for a background callback.`)
     }
 
+    if (
+      node.parent_agent_id &&
+      CollabAgentNode.isActive(node.status) &&
+      node.status !== "waiting_interaction" &&
+      (input.caller || node.status === "blocked_on_children" || SessionOwnership.current(node.session_id) === "collab")
+    ) {
+      if (node.spec.policy?.detach_on_terminal)
+        throw new Error(`Cannot resume leased agent ${node.id}; use steer_agent for this run.`)
+      const parent = CollabAgentNode.load(node.parent_agent_id)
+      if (
+        (input.expectedParentAgentId !== undefined && input.expectedParentAgentId !== parent.id) ||
+        (input.expectedRunId !== undefined && input.expectedRunId !== node.run_id)
+      )
+        throw new Error("Agent run changed before resume")
+      steer({
+        ...CollabControl.target(node),
+        source: "parent",
+        sessionID: input.caller?.sessionID ?? parent.session_id,
+        run: input.caller ? input.caller.run : CollabControl.identity(parent),
+        message: input.prompt,
+        generation: input.expectedGeneration ?? CollabAgentNode.generation(node.spec),
+        requestId: input.requestId,
+      })
+      return node
+    }
     const lease = SessionOwnership.claim(node.session_id, "collab")
     if (!lease) throw new Session.BusyError(node.session_id)
     let released = false
@@ -245,6 +309,16 @@ export namespace Collab {
       }
 
       const waiting = node.status === "waiting_interaction"
+      if (input.waitMessageId) {
+        const { Workflow } = await import("@/workflow")
+        const inst = Workflow.latest(node.session_id)
+        if (
+          !waiting ||
+          inst?.status !== "waiting_interaction" ||
+          inst.steps[inst.current_index]?.interaction?.wait_after_user_message_id !== input.waitMessageId
+        )
+          throw new Error("Interaction changed before resume")
+      }
       if (node.spec.policy?.detach_on_terminal && !waiting) {
         throw new Error(`Cannot resume leased agent ${node.id} while status is ${node.status}.`)
       }
@@ -295,38 +369,48 @@ export namespace Collab {
       // 1) Transition child back to running; clear prior error but keep result
       //    history. 2) Re-bump parent's active_children only for terminal
       //    resumes. Waiting children never left the active count.
-      if (waiting) {
-        node = CollabAgentNode.transition(
-          node.id,
-          "running",
-          { phase: "main_loop" },
-          { runId: node.run_id, parentId: node.parent_agent_id, status: "waiting_interaction" },
+      const previous = node
+      node = Database.transaction(() => {
+        if (!lease.valid()) throw new Session.BusyError(previous.session_id)
+        const caller = input.caller && CollabAgentNode.loadBySessionId(input.caller.sessionID)
+        if (
+          input.caller &&
+          (!caller ||
+            CollabControl.identity(caller) !== input.caller.run ||
+            !CollabAgentNode.isAncestor(caller.id, previous.id))
         )
-      } else {
-        node = CollabAgentNode.activate(node.id, {
-          runId: node.run_id,
-          parentId: node.parent_agent_id,
-          generation: CollabAgentNode.generation(node.spec),
-          resume: true,
-          startParent: input.startParent,
-        })
-      }
-
-      const resumed = waiting && CollabMessage.resumeInput(node.id, node.run_id, input.prompt, input.model)
-      if (!resumed) {
-        // Post before starting the loop so its first drain consumes this input
-        // instead of replaying spec.initialPrompt.
+          throw new Error("Caller identity changed before activation")
+        const expected = { runId: previous.run_id, parentId: previous.parent_agent_id }
+        const active = waiting
+          ? CollabAgentNode.transition(
+              previous.id,
+              "running",
+              { phase: "main_loop", error: null },
+              {
+                ...expected,
+                status: "waiting_interaction",
+              },
+            )
+          : CollabAgentNode.activate(previous.id, {
+              ...expected,
+              generation: CollabAgentNode.generation(previous.spec),
+              resume: true,
+              startParent: input.startParent,
+            })
+        if (waiting && CollabMessage.resumeInput(active.id, active.run_id, input.prompt, input.model)) return active
         const posted = CollabMessage.post({
-          recipientAgentId: node.id,
-          senderAgentId: null,
-          runId: node.run_id,
-          expectedParentAgentId: node.parent_agent_id,
-          expectedRunId: node.run_id,
+          recipientAgentId: active.id,
+          senderAgentId: caller?.id,
+          senderRunId: caller && CollabControl.identity(CollabAgentNode.load(caller.id)),
+          runId: active.run_id,
+          expectedParentAgentId: active.parent_agent_id,
+          expectedRunId: active.run_id,
           kind: "user_input",
           payload: { text: input.prompt, model: input.model },
         })
-        if (!posted) throw new Error(`Cannot resume agent ${node.id}: ownership changed before resume.`)
-      }
+        if (!posted) throw new Error(`Cannot resume agent ${active.id}: ownership changed before resume.`)
+        return active
+      })
 
       unlock()
       void CollabLoop.start(node.id)
@@ -455,6 +539,16 @@ export namespace Collab {
     return CollabAgentNode.spec(root.id, { ...root.spec, serviceTier })
   }
 
+  export function hasPendingReport(sessionId: string) {
+    const node = CollabAgentNode.loadBySessionId(sessionId)
+    if (!node || node.error || !CollabAgentNode.isActive(node.status)) return false
+    // Only yield to an existing driver. A standalone human prompt owns its reply until idle.
+    if (!CollabRuntime.matches(node.id, { runId: node.run_id, parentId: node.parent_agent_id }) &&
+        !CollabAutoWake.isDriving(sessionId)) return false
+    const pending = CollabMessage.pendingWakeKinds(node.id)
+    return pending.has("child_milestone") || pending.has("child_attention")
+  }
+
   export function hasOutstandingAsyncWork(sessionId: string): boolean {
     const state = workflowAsyncState(sessionId)
     return (
@@ -510,7 +604,7 @@ export namespace Collab {
   }
 
   export function listLatestProgress(agentId: string): Record<string, unknown> {
-    const msgs = CollabMessage.list(agentId, { kind: "child_progress", limit: 500 })
+    const msgs = CollabMessage.list(agentId, { kind: "child_progress", limit: 500, latest: true })
     const latest = new Map<string, unknown>()
     for (const m of msgs) {
       const payload = m.payload_json as { childAgentId?: string }

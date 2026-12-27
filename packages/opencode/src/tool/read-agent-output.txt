@@ -1,4 +1,4 @@
-Read the full output of a specific child agent (completed, failed, or canceled).
+Read the latest output of a specific child. For active runs this is work in progress, not a result.
 
 Use this tool when:
 - The `summary` in a `child_done` card you received was truncated (marked with "[truncated]") and you need the complete text.
@@ -10,7 +10,7 @@ DO NOT use this tool for polling. A child's summary is already injected into you
 ## Parameters
 
 - `agent_id` (required): the child's agent_id. Get it from `spawn_agent` output, `list_children`, or the `child_done` card.
-- `include_progress` (optional, default false): include the full `child_progress` event history. Progress data can be large; only enable it if you specifically need step-by-step context.
+- `include_progress` (optional, default false): include the latest 500 progress, milestone and attention events sent by the child for this run. Only request these if necessary for a decision.
 - `max_bytes` (optional, default 65536): cap on the returned summary text length. Content exceeding the cap is truncated with a "[truncated]" marker. Set higher only if you actually need a long result.
 
 ## Returns

@@ -18,6 +18,9 @@ export const WAKE_MESSAGE_KINDS: readonly CollabMsgKind[] = [
   "child_done",
   "child_failed",
   "child_waiting",
+  "child_attention",
+  "child_milestone",
+  "parent_instruction",
   "remote_task_terminal",
   "scheduled_task_due",
   "cancel",
@@ -28,6 +31,23 @@ export const DIRECT_MESSAGE_KINDS: readonly CollabMsgKind[] = [
   "session_remote_task_terminal",
   "session_scheduled_task_due",
 ]
+
+export const InstructionSchema = z.object({
+  text: z.string().trim().min(1).max(16384),
+  source: z.enum(["parent", "human"]),
+  priority: z.enum(["normal", "urgent"]),
+  parentId: z.string(),
+  generation: z.number(),
+})
+export type Instruction = z.infer<typeof InstructionSchema>
+
+export const Supervision = z.object({
+  mode: z.enum(["passive", "milestone", "active"]),
+  min_interval_ms: z.number().int().min(1000).optional(),
+  max_wakes_per_run: z.number().int().positive().optional(),
+  notify_on_stall: z.boolean().optional(),
+  notify_on_error: z.boolean().optional(),
+})
 
 export const ProgressInjectionSchema = z.enum(["none", "latest", "all"])
 export type ProgressInjection = z.infer<typeof ProgressInjectionSchema>
@@ -43,6 +63,7 @@ export const AgentPolicySchema = z
     progress_injection: ProgressInjectionSchema.default("latest").optional(),
     summarize: z.boolean().optional(),
     detach_on_terminal: z.boolean().optional(),
+    supervision: Supervision.optional(),
   })
   .meta({ ref: "CollabAgentPolicy" })
 export type AgentPolicy = z.infer<typeof AgentPolicySchema>
@@ -174,6 +195,8 @@ export const SystemPayloadSchema = z.object({
 export type SystemPayload = z.infer<typeof SystemPayloadSchema>
 
 export type CollabPayload =
+  | { kind: "parent_instruction"; data: Instruction }
+  | { kind: "child_attention" | "child_milestone"; data: ChildProgressPayload }
   | { kind: "child_done"; data: ChildDonePayload }
   | { kind: "child_failed"; data: ChildFailedPayload }
   | { kind: "child_waiting"; data: ChildWaitingPayload }
@@ -217,6 +240,11 @@ export const MessageInfoSchema = z
     id: z.string(),
     recipient_agent_id: z.string(),
     sender_agent_id: z.string().nullable(),
+    sender_run_id: z.string().nullable(),
+    recipient_run_id: z.string().nullable(),
+    delivery_id: z.string().nullable(),
+    time_injected: z.number().nullable(),
+    step_id: z.string().nullable(),
     run_id: z.string().nullable(),
     kind: CollabMsgKindSchema,
     payload: z.unknown(),
@@ -227,3 +255,22 @@ export const MessageInfoSchema = z
   })
   .meta({ ref: "CollabMessage" })
 export type MessageInfo = z.infer<typeof MessageInfoSchema>
+
+export const RunSchema = z
+  .object({
+    id: z.string(),
+    agent_id: z.string(),
+    parent_agent_id: z.string(),
+    parent_run_id: z.string().nullable(),
+    binding: z.enum(["spawned", "leased", "attached"]),
+    initiator: RunInitiatorSchema,
+    paused: z.boolean(),
+    status: CollabAgentStatusSchema,
+    time_started: z.number(),
+    time_ended: z.number().nullable(),
+    summary: z.string().nullable(),
+    steps: z.number(),
+    tokens: z.number(),
+    cost: z.number(),
+  })
+  .meta({ ref: "CollabRun" })

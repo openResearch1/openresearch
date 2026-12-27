@@ -8,6 +8,9 @@ import { Bus } from "../../src/bus"
 import { Collab } from "../../src/collab"
 import { CollabAgentNode } from "../../src/collab/agent-node"
 import { CollabAutoWake } from "../../src/collab/auto-wake"
+import { CollabRun } from "../../src/collab/run"
+import { DelegateExperimentTool, ReportParentTool, SteerAgentTool } from "../../src/tool/coordination"
+import { DelegateAtomTool } from "../../src/tool/delegate-atom"
 import { CollabEvent } from "../../src/collab/events"
 import { CollabLoop } from "../../src/collab/loop"
 import { CollabMessage } from "../../src/collab/message"
@@ -22,15 +25,19 @@ import { ExperimentRemoteTaskListener } from "../../src/research/experiment-remo
 import { RemoteTaskListenerTable } from "../../src/research/remote-task-listener.sql"
 import { ResearchSessionControl } from "../../src/research/session-control"
 import { AtomTable, ExperimentTable, RemoteTaskTable, ResearchProjectTable } from "../../src/research/research.sql"
+import { ScheduledTask } from "../../src/scheduler/scheduled-task"
 import { Session } from "../../src/session"
+import { LLM } from "../../src/session/llm"
 import type { MessageV2 } from "../../src/session/message-v2"
 import { SessionPrompt } from "../../src/session/prompt"
 import { SessionStatus } from "../../src/session/status"
 import { SessionOwnership } from "../../src/session/ownership"
+import { SessionOwnershipTable } from "../../src/session/ownership.sql"
 import { Database } from "../../src/storage/db"
 import { ResumeAgentTool } from "../../src/tool/resume-agent"
 import { SpawnAgentTool } from "../../src/tool/spawn-agent"
 import type { Tool } from "../../src/tool/tool"
+import { fn } from "../../src/util/fn"
 import { tmpdir } from "../fixture/fixture"
 
 CollabAutoWake.setEnabled(false)
@@ -84,6 +91,179 @@ async function seed(input?: { session?: boolean }) {
 }
 
 describe("research.experiment-agent", () => {
+  test("Main steers a sleeping Atom which updates a running Experiment, then the Atom releases once", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const item = await seed()
+        const main = await Session.create({ title: "Main" })
+        const model = { providerID: "opencode", id: "kimi-k2.5-free" }
+        const ctx = (sessionID: string): Tool.Context => ({
+          sessionID,
+          agent: "research",
+          messageID: Identifier.ascending("message"),
+          extra: { model },
+          abort: new AbortController().signal,
+          messages: [],
+          ask: async () => {},
+          metadata: () => {},
+        })
+        const steer = await SteerAgentTool.init()
+        const experiment = await DelegateExperimentTool.init()
+        const delegate = await DelegateAtomTool.init()
+        const release = Promise.withResolvers<void>()
+        const atom: string[] = []
+        const exp: string[] = []
+        const enabled = CollabAutoWake.isEnabled()
+        CollabAutoWake.setEnabled(true)
+        const stream = spyOn(LLM, "stream").mockImplementation(async (input) => {
+          if (input.small || ![item.atom.id, item.exp!.id].includes(input.sessionID))
+            return {
+              text: Promise.resolve("title"),
+              fullStream: (async function* () {})(),
+            } as unknown as LLM.StreamOutput
+          const child = input.sessionID === item.exp!.id
+          const requests = child ? exp : atom
+          requests.push(JSON.stringify(input.messages))
+          const first = requests.length === 1
+          return {
+            fullStream: (async function* () {
+              yield { type: "start" }
+              if (!child && first)
+                await experiment.execute({ exp_id: item.expId, prompt: "verify the claim" }, ctx(item.atom.id))
+              if (child && first) await release.promise
+              yield {
+                type: "finish-step",
+                finishReason: child && first ? "tool-calls" : "stop",
+                usage: { inputTokens: 1, outputTokens: 1 },
+              }
+              yield { type: "finish" }
+            })(),
+          } as unknown as LLM.StreamOutput
+        })
+        CollabAutoWake.setDriveTurnOverrideForTesting(async () => {})
+        try {
+          const result = await delegate.execute({ atom_id: item.atomId, prompt: "validate the claim" }, ctx(main.id))
+          const id = result.metadata.agentId!
+          const root = Collab.getBySession(main.id)!
+          for (let i = 0; i < 500 && (!exp.length || CollabRuntime.has(id)); i++) await Bun.sleep(10)
+          expect(Collab.get(id)).toMatchObject({ status: "blocked_on_children", active_children: 1 })
+          expect(SessionOwnership.current(item.atom.id)).toBeUndefined()
+          expect(SessionOwnership.current(item.exp!.id)).toBe("collab")
+          await steer.execute({ agent_id: id, message: "review new premise" }, ctx(main.id))
+          for (let i = 0; i < 300 && atom.length < 2; i++) await Bun.sleep(10)
+          expect(atom[1]).toContain("review new premise")
+          const target = ExperimentAgent.get(item.expId)!
+          await steer.execute({ agent_id: target.id, message: "revise validation scope" }, ctx(item.atom.id))
+          release.resolve()
+          for (let i = 0; i < 500 && Collab.get(id).parent_agent_id; i++) await Bun.sleep(10)
+          expect(exp[1]).toContain("revise validation scope")
+          expect(exp[1]).not.toContain("review new premise")
+          expect(Collab.get(target.id)).toMatchObject({
+            parent_agent_id: id,
+            status: "completed",
+            run_id: target.run_id,
+          })
+          expect(Collab.get(id).parent_agent_id).toBeNull()
+          expect(Collab.get(root.id).active_children).toBe(0)
+          expect(CollabMessage.list(id, { kind: "child_done" })).toHaveLength(1)
+          expect(CollabMessage.list(root.id, { kind: "child_done" })).toHaveLength(1)
+          await expect(steer.execute({ agent_id: id, message: "late" }, ctx(main.id))).rejects.toThrow("direct parent")
+        } finally {
+          release.resolve()
+          stream.mockRestore()
+          CollabAutoWake.setDriveTurnOverrideForTesting(undefined)
+          CollabAutoWake.setEnabled(enabled)
+        }
+      },
+    })
+  }, 20000)
+
+  for (const controlled of [false, true]) {
+    test(`steering both research delegation edges (controller=${controlled})`, async () => {
+      await using tmp = await tmpdir({ git: true })
+      await Instance.provide({
+        directory: tmp.path,
+        fn: async () => {
+          const item = await seed()
+          const session = await Session.create({ title: "Main" })
+          const ctx = (sessionID: string): Tool.Context => ({
+            sessionID,
+            agent: "research",
+            messageID: Identifier.ascending("message"),
+            abort: new AbortController().signal,
+            messages: [],
+            ask: async () => {},
+            metadata: () => {},
+          })
+          const start = spyOn(CollabLoop, "start").mockResolvedValue()
+          try {
+            const controller = controlled
+              ? await Collab.ensureRootFromSession(session.id, {
+                  name: "controller",
+                  subagentType: "controller",
+                  spec: { initialPrompt: "root" },
+                })
+              : undefined
+            const main = controller
+              ? (
+                  await Collab.spawn({
+                    parentAgentId: controller.id,
+                    subagentType: "research",
+                    name: "Main",
+                    spec: { initialPrompt: "research" },
+                  })
+                ).session_id
+              : session.id
+            const atom = await (
+              await DelegateAtomTool.init()
+            ).execute({ atom_id: item.atomId, prompt: "validate" }, ctx(main))
+            const exp = await (
+              await DelegateExperimentTool.init()
+            ).execute({ exp_id: item.expId, prompt: "verify" }, ctx(item.atom.id))
+            expect(CollabRun.get(atom.metadata.runId)).toMatchObject({ binding: "leased" })
+            expect(CollabRun.get(exp.metadata.run_id!)).toMatchObject({
+              binding: "attached",
+              parent_run_id: atom.metadata.runId,
+            })
+            const steer = await SteerAgentTool.init()
+            const report = await ReportParentTool.init()
+            const a = Collab.get(atom.metadata.agentId!)
+            const e = Collab.get(exp.metadata.agent_id)
+            const leases = [
+              SessionOwnership.claim(a.session_id, "collab"),
+              SessionOwnership.claim(e.session_id, "collab"),
+            ]
+            try {
+              CollabAgentNode.transition(a.id, "blocked_on_children")
+              CollabAgentNode.transition(e.id, "blocked_on_children")
+              await steer.execute({ agent_id: a.id, run_id: a.run_id!, message: "new evidence" }, ctx(main))
+              await steer.execute({ agent_id: e.id, message: "new goal" }, ctx(a.session_id))
+              await expect(steer.execute({ agent_id: e.id, message: "bypass" }, ctx(main))).rejects.toThrow(
+                "direct parent",
+              )
+              await report.execute({ kind: "attention", message: "decision" }, ctx(e.session_id))
+              await report.execute({ kind: "milestone", message: "finding" }, ctx(a.session_id))
+              expect(CollabMessage.list(a.id, { kind: "child_attention" })).toHaveLength(1)
+              expect(CollabMessage.list(a.parent_agent_id!, { kind: "child_milestone" })).toHaveLength(1)
+              for (const node of [a, e]) {
+                expect(CollabMessage.list(node.id, { kind: "parent_instruction" })).toMatchObject([
+                  { sender_agent_id: node.parent_agent_id, run_id: node.run_id },
+                ])
+                expect(Collab.get(node.parent_agent_id!).active_children).toBe(1)
+              }
+            } finally {
+              for (const release of leases) release?.()
+            }
+          } finally {
+            start.mockRestore()
+          }
+        },
+      })
+    })
+  }
+
   test("attaches existing experiments as idle children idempotently", async () => {
     await using tmp = await tmpdir({ git: true })
     await Instance.provide({
@@ -178,6 +358,62 @@ describe("research.experiment-agent", () => {
         } finally {
           CollabAutoWake.setEnabled(false)
           CollabAutoWake.setDriveTurnOverrideForTesting(undefined)
+        }
+      },
+    })
+  })
+
+  test("an earlier direct callback wakes an experiment that is still waiting on a collab task", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const item = await seed()
+        const attached = await ExperimentAgent.attach(item.expId)
+        const id = attached.agentId!
+        const task = (title: string) =>
+          ExperimentRemoteTask.create({
+            expId: item.expId,
+            kind: "experiment_run",
+            title,
+            server: "{}",
+            remoteRoot: "/tmp",
+            screenName: title,
+            command: "train",
+          })
+        const first = task("first")
+        ExperimentRemoteTaskListener.register({ taskId: first.task_id, agentId: id })
+        const node = CollabAgentNode.activate(id, undefined, "human")
+        const second = task("second")
+        ExperimentRemoteTask.update({ taskId: second.task_id, status: "running" })
+        ExperimentRemoteTaskListener.register({ taskId: second.task_id, agentId: id })
+
+        const mock = fn(SessionPrompt.PromptInput, async (input): Promise<MessageV2.WithParts> => {
+          expect(SessionOwnership.current(node.session_id)).toBe("collab")
+          return { info: { role: "assistant", parentID: input.messageID } as MessageV2.Assistant, parts: [] }
+        })
+        const prompt = spyOn(SessionPrompt, "prompt").mockImplementation(mock)
+        CollabAutoWake.setEnabled(true)
+        const loop = CollabLoop.start(id)
+        const wait = async (ready: () => boolean) => {
+          for (let i = 0; i < 100 && !ready(); i++) await Bun.sleep(5)
+          expect(ready()).toBe(true)
+        }
+        try {
+          await wait(() => CollabAgentNode.load(id).status === "blocked_on_children")
+          ExperimentRemoteTask.update({ taskId: first.task_id, status: "finished" })
+          const read = () => CollabMessage.list(id, { kind: "session_remote_task_terminal" })[0]
+          await wait(() => read()?.status === "consumed" && CollabAgentNode.load(id).status === "blocked_on_children")
+          expect(prompt).toHaveBeenCalledTimes(1)
+          expect(read().payload_json).toMatchObject({ deliveryMessageId: prompt.mock.calls[0][0].messageID })
+          expect(CollabAgentNode.load(id).run_id).toBe(node.run_id)
+          expect(ExperimentRemoteTaskListener.has(id, "collab")).toBeDefined()
+          expect(ExperimentRemoteTask.get(second.task_id)?.status).toBe("running")
+        } finally {
+          CollabAutoWake.setEnabled(false)
+          CollabRuntime.clear(id)
+          await loop
+          prompt.mockRestore()
         }
       },
     })
@@ -1333,6 +1569,10 @@ describe("research.experiment-agent", () => {
           expect(inputs[0].noReply).toBe(true)
           expect(inputs[0].variant).toBe("fast")
           for (const child of children) {
+            // start() is stubbed here; simulate delivery of the durable spawn brief before finish().
+            const initial = CollabMessage.drain(child.id)
+            expect(initial.map((msg) => msg.kind)).toEqual(["user_input"])
+            CollabMessage.ack(initial)
             CollabAgentNode.finish({
               id: child.id,
               runId: child.run_id,
@@ -1390,6 +1630,62 @@ describe("research.experiment-agent", () => {
         expect(node.active_children).toBe(0)
         expect(CollabAgentNode.loadChildren(node.id)).toHaveLength(0)
         expect(CollabAgentNode.load(node.parent_agent_id!).active_children).toBe(0)
+      },
+    })
+  })
+
+  test("human completion returns idle without loading session history", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const item = await seed()
+        const attached = await ExperimentAgent.attach(item.expId)
+        const node = CollabAgentNode.activate(attached.agentId!, undefined, "human")
+        const messages = spyOn(Session, "messages")
+        try {
+          await CollabLoop.start(node.id)
+          expect(messages).not.toHaveBeenCalled()
+          expect(CollabAgentNode.load(node.id)).toMatchObject({ status: "idle", run_id: null, initiator: null })
+        } finally {
+          messages.mockRestore()
+        }
+      },
+    })
+  })
+
+  test("a lease expiring during summary extraction cannot spin or report completion", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const item = await seed()
+        const attached = await ExperimentAgent.attach(item.expId)
+        const node = CollabAgentNode.activate(attached.agentId!)
+        const schema = Session.messages.schema
+        const messages = spyOn(Session, "messages").mockImplementation(
+          fn(schema, async () => {
+            // Abort on a second read so a regression cannot hang the test runner.
+            if (!SessionOwnership.current(node.session_id)) CollabRuntime.abort(node.id)
+            Database.use((db) =>
+              db
+                .update(SessionOwnershipTable)
+                .set({ expires_at: 0 })
+                .where(eq(SessionOwnershipTable.session_id, node.session_id))
+                .run(),
+            )
+            return [] as MessageV2.WithParts[]
+          }),
+        )
+        try {
+          await CollabLoop.start(node.id)
+          expect(messages).toHaveBeenCalledTimes(1)
+          expect(CollabAgentNode.load(node.id).status).toBe("running")
+          expect(CollabMessage.list(node.parent_agent_id!, { kind: "child_done" })).toHaveLength(0)
+        } finally {
+          CollabRuntime.clear(node.id)
+          messages.mockRestore()
+        }
       },
     })
   })
@@ -1453,7 +1749,10 @@ describe("research.experiment-agent", () => {
       fn: async () => {
         const item = await seed()
         const attached = await ExperimentAgent.attach(item.expId)
+        const due = Date.now() + 60_000
+        const direct = ScheduledTask.create({ agentId: attached.agentId!, dueAt: due, prompt: "independent" })
         const parent = CollabAgentNode.activate(attached.agentId!, undefined, "human")
+        const pending = ScheduledTask.create({ agentId: parent.id, dueAt: due, prompt: "run reminder" })
         const session = await Collab.createSubSession({ title: "interrupted child" })
         const child = CollabAgentNode.create({
           id: Identifier.ascending("collab_agent"),
@@ -1505,6 +1804,9 @@ describe("research.experiment-agent", () => {
         expect(CollabAgentNode.load(grandchild.id).status).toBe("canceled")
         expect(ExperimentRemoteTaskListener.has(parent.id)).toBeUndefined()
         expect(ExperimentRemoteTask.get(task.task_id)?.status).toBe("running")
+        expect(ScheduledTask.get(pending.id)?.status).toBe("canceled")
+        expect(ScheduledTask.get(direct.id)?.status).toBe("pending")
+        ScheduledTask.cancel({ id: direct.id, agentId: parent.id })
 
         const start = spyOn(CollabLoop, "start").mockResolvedValue()
         try {

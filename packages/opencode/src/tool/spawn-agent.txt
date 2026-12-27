@@ -26,9 +26,10 @@ You can pass any of these as `agent_type`:
 - `name`: short, human-readable label for this task (stored as the spawned agent's name).
 - `prompt`: initial task / question. This becomes the spawned agent's first user message.
 - `model`: optional `{ providerID, modelID }` override. If omitted, the spawned agent follows **your current model**, ahead of its configured agent model.
-- `policy.on_fail`: `fail_fast` (default) | `continue` | `retry_once`. What happens to you if this peer fails.
+- `policy.on_fail`: `fail_fast` (default) | `continue` | `retry_once`. The peer's failure policy for its children. `retry_once` also limits retryable provider requests to one retry, without restarting side-effecting tasks.
+- `policy.supervision`: `passive` and `milestone` keep routine steps quiet; `active` also promotes selected automatic updates. `min_interval_ms` and `max_wakes_per_run` limit automatic notifications, including `notify_on_error` and `notify_on_stall`. Explicit `report_parent` messages always notify you with their full text, possibly together in one turn.
 - `policy.progress_injection`: `none` | `latest` (default) | `all`. How accumulated peer progress is folded into your context when you wake.
 - `policy.timeout_ms`: optional per-peer timeout.
 - `policy.maxChildren`: optional cap on your own direct peers.
 
-Returns: `{ agent_id, session_id, status }`. Save `agent_id` for use with `list_children` / `cancel_agent` / `resume_agent` / `read_agent_output`.
+Returns: `{ agent_id, session_id, run_id, status }`. Use `steer_agent` for running direct children when new information arrives. Reports are not final results. Use `resume_agent` for child_waiting or new work after completion.

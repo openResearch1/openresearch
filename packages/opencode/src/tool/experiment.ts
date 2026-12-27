@@ -147,6 +147,7 @@ export const ExperimentCreateTool = Tool.define("experiment_create", {
         `- Atom: ${atom.atom_name} (${atom.atom_id})`,
         `- Session ID: ${session.id}`,
         attached.agentId ? `- Agent ID: ${attached.agentId}` : null,
+        "The Experiment starts idle. Use delegate_experiment(exp_id, prompt) from its Atom to start work.",
         `- Baseline branch: ${params.baselineBranch}`,
         `- Baseline commit: ${baseline}`,
         `- Experiment branch: ${expId}`,

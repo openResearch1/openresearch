@@ -52,6 +52,7 @@ export namespace CollabDelivery {
     msgs: CollabMessage.Row[]
     messageID?: string
     match: (msg: MessageV2.WithParts) => boolean
+    check?: () => void
     prompt: (messageID?: string) => Promise<MessageV2.WithParts>
   }) {
     let messageID = input.messageID
@@ -96,6 +97,7 @@ export namespace CollabDelivery {
       const exact = messageID
         ? await MessageV2.get({ sessionID: input.node.session_id, messageID }).catch(() => undefined)
         : undefined
+      input.check?.()
       const result =
         exact?.info.role === "user" && input.match(exact)
           ? await SessionPrompt.loop({ sessionID: input.node.session_id })

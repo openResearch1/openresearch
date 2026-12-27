@@ -32,7 +32,7 @@ export namespace CollabRecovery {
       if (delay > 0) {
         CollabRuntime.schedule(node.id, delay, () => {
           void CollabSupervisor.stop(node.id, CollabAgentNode.generation(node.spec))
-        })
+        }, "stop")
         continue
       }
       await CollabSupervisor.stop(node.id, CollabAgentNode.generation(node.spec))

@@ -49,6 +49,7 @@ Use article and project tools as sources of truth. Preserve provenance, source b
 - Do not specify experiment stages, metrics, code changes, runtime constraints, or audit requirements. The Atom Session decides which scientific parts require evidence, and the Experiment Session decides how to obtain it.
 - After delegation, follow the tool's asynchronous lifecycle: end the turn, wait for the standard callback, and do not poll.
 - Use `resume_agent` only while that Atom is waiting for input. After terminal release, use `delegate_atom` again when new focused work is needed.
+- On changed objectives or material evidence, use `steer_agent` on your currently leased Atom to adjust scientific scope only. Do not steer Experiments or Reviewers. If delegated, use `report_parent` for a major milestone or non-blocking decision, not routine progress.
 - Do not describe this lifecycle as creating a new Atom Session.
 - When refinement is needed, update the same Atom and preserve its prior claim and evidence before delegating it again. Create another Atom only for a distinct reusable scientific conclusion.
 - Do not delegate mechanically. Decide whether direct graph maintenance or focused Atom work is the better next action.

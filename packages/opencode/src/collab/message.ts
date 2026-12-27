@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "crypto"
 
-import { and, asc, eq, gte, inArray, isNull, notInArray, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm"
 import { Database } from "@/storage/db"
 import { Bus } from "@/bus"
 import { Identifier } from "@/id/id"
 import { Log } from "@/util/log"
-import { CollabAgentTable, CollabMessageTable } from "./collab.sql"
+import { CollabAgentTable, CollabMessageTable, CollabRunTable } from "./collab.sql"
 import type { ChildWaitingPayload, CollabMsgKind, UserInputPayload } from "./types"
 import { DIRECT_MESSAGE_KINDS, WAKE_MESSAGE_KINDS } from "./types"
 import { CollabEvent } from "./events"
@@ -16,7 +16,15 @@ export namespace CollabMessage {
   const DRAIN_BATCH = 64
 
   const CHILD_TERMINAL_KINDS = new Set<CollabMsgKind>(["child_done", "child_failed"])
-  const CHILD_REPORT_KINDS = new Set<CollabMsgKind>(["child_done", "child_failed", "child_waiting", "child_progress"])
+  const CHILD_REPORT_KINDS = new Set<CollabMsgKind>([
+    "child_done",
+    "child_failed",
+    "child_waiting",
+    "child_progress",
+    "child_attention",
+    "child_milestone",
+  ])
+  const outer = WAKE_MESSAGE_KINDS.filter((kind) => kind !== "parent_instruction")
   const ACTIVE_AGENT_STATUSES = new Set(["pending", "running", "blocked_on_children", "waiting_interaction"])
 
   export function isDirectKind(kind: string): kind is CollabMsgKind {
@@ -44,11 +52,18 @@ export namespace CollabMessage {
     expectedRunId?: string | null
     expectedErrorCode?: string | null
     expectedLifecycle?: string
+    requestId?: string
+    senderRunId?: string | null
     kind: CollabMsgKind
     payload: unknown
   }
 
   export function post(input: PostInput): string | undefined {
+    if (
+      input.kind === "parent_instruction" &&
+      (!input.expectedParentAgentId || !input.runId || input.runId !== input.expectedRunId)
+    )
+      throw new Error("Instruction requires an active parent and a pinned run")
     const generated = Identifier.ascending("collab_msg")
     const now = Date.now()
 
@@ -81,10 +96,30 @@ export namespace CollabMessage {
         CHILD_REPORT_KINDS.has(input.kind) && input.senderAgentId
           ? tx.select().from(CollabAgentTable).where(eq(CollabAgentTable.id, input.senderAgentId)).get()
           : undefined
-      if (
-        sender &&
-        ((sender.spec_json as { metadata?: { stoppedByUser?: unknown } }).metadata?.stoppedByUser === true)
-      ) {
+      if (input.requestId && input.runId) {
+        const duplicate = tx
+          .select()
+          .from(CollabMessageTable)
+          .where(
+            and(
+              eq(CollabMessageTable.recipient_agent_id, input.recipientAgentId),
+              eq(CollabMessageTable.run_id, input.runId),
+              eq(CollabMessageTable.request_id, input.requestId),
+            ),
+          )
+          .get()
+        if (duplicate) {
+          if (duplicate.sender_agent_id !== (input.senderAgentId ?? null) || duplicate.kind !== input.kind)
+            throw new Error("Collab request identity changed")
+          if (
+            input.kind === "parent_instruction" &&
+            JSON.stringify(duplicate.payload_json) !== JSON.stringify(input.payload)
+          )
+            throw new Error("Instruction request key already used with different content")
+          return { id: duplicate.id, inserted: false }
+        }
+      }
+      if (sender && (sender.spec_json as { metadata?: { stoppedByUser?: unknown } }).metadata?.stoppedByUser === true) {
         return { id: undefined, inserted: false }
       }
       const value =
@@ -153,7 +188,10 @@ export namespace CollabMessage {
 
       if (guarded) {
         if (
-          ((CHILD_REPORT_KINDS.has(input.kind) || input.kind === "cancel") &&
+          ((CHILD_REPORT_KINDS.has(input.kind) ||
+            input.kind === "cancel" ||
+            input.kind === "parent_instruction" ||
+            input.kind === "user_input") &&
             !ACTIVE_AGENT_STATUSES.has(recipient!.status)) ||
           (isDirectKind(input.kind) &&
             (recipient!.spec as { metadata?: { stoppedByUser?: unknown } }).metadata?.stoppedByUser === true)
@@ -220,6 +258,9 @@ export namespace CollabMessage {
           id,
           recipient_agent_id: input.recipientAgentId,
           sender_agent_id: input.senderAgentId ?? null,
+          sender_run_id: input.senderRunId ?? sender?.run_id ?? null,
+          recipient_run_id: recipient?.run ?? (CHILD_REPORT_KINDS.has(input.kind) ? null : run),
+          request_id: input.requestId,
           run_id: run,
           kind: input.kind,
           payload_json: payload as any,
@@ -286,6 +327,11 @@ export namespace CollabMessage {
           kind: input.kind,
         }),
       )
+      if (input.kind === "parent_instruction" && run && (payload as { priority: string }).priority === "urgent") {
+        Database.effect(() =>
+          Bus.publish(CollabEvent.Control, { agentId: input.recipientAgentId, runId: run, action: "urgent" }),
+        )
+      }
       return { id, inserted: true }
     })
 
@@ -339,6 +385,13 @@ export namespace CollabMessage {
         .returning()
         .get()
       if (!updated) throw new Error(`Agent not found: ${input.agentId}`)
+      if (run) {
+        tx.update(CollabRunTable)
+          .set({ status: "waiting_interaction", paused: false })
+          .where(eq(CollabRunTable.id, run))
+          .run()
+      }
+      dropInstructions(input.agentId)
       const payload = {
         ...input.payload,
         ...(updated.run_id ? { runId: updated.run_id } : {}),
@@ -350,6 +403,8 @@ export namespace CollabMessage {
           id,
           recipient_agent_id: input.recipientAgentId,
           sender_agent_id: input.agentId,
+          sender_run_id: updated.run_id,
+          recipient_run_id: parent.run_id,
           run_id: updated.run_id,
           kind: "child_waiting",
           payload_json: payload as any,
@@ -417,31 +472,33 @@ export namespace CollabMessage {
                 and(
                   eq(CollabMessageTable.recipient_agent_id, agentId),
                   eq(CollabMessageTable.status, "pending"),
-                  inArray(CollabMessageTable.kind, [...WAKE_MESSAGE_KINDS]),
+                  inArray(CollabMessageTable.kind, outer),
                 ),
               )
               .orderBy(asc(CollabMessageTable.id))
               .limit(1)
               .get()
           : undefined
-      const found = cancel || (mode === "collab" && !wake)
-        ? []
-        : tx
-            .select()
-            .from(CollabMessageTable)
-            .where(
-              and(
-                eq(CollabMessageTable.recipient_agent_id, agentId),
-                eq(CollabMessageTable.status, "pending"),
-                mode === "direct"
-                  ? inArray(CollabMessageTable.kind, [...DIRECT_MESSAGE_KINDS])
-                  : notInArray(CollabMessageTable.kind, [...DIRECT_MESSAGE_KINDS]),
-              ),
-            )
-            .orderBy(asc(CollabMessageTable.id))
-            .limit(DRAIN_BATCH)
-            .all()
-      const batch = wake && !found.some((row) => row.id === wake.id) ? [...found.slice(0, DRAIN_BATCH - 1), wake] : found
+      const found =
+        cancel || (mode === "collab" && !wake)
+          ? []
+          : tx
+              .select()
+              .from(CollabMessageTable)
+              .where(
+                and(
+                  eq(CollabMessageTable.recipient_agent_id, agentId),
+                  eq(CollabMessageTable.status, "pending"),
+                  mode === "direct"
+                    ? inArray(CollabMessageTable.kind, [...DIRECT_MESSAGE_KINDS])
+                    : notInArray(CollabMessageTable.kind, [...DIRECT_MESSAGE_KINDS, "parent_instruction"]),
+                ),
+              )
+              .orderBy(asc(CollabMessageTable.id))
+              .limit(DRAIN_BATCH)
+              .all()
+      const batch =
+        wake && !found.some((row) => row.id === wake.id) ? [...found.slice(0, DRAIN_BATCH - 1), wake] : found
       const user = mode === "collab" ? batch.findIndex((row) => row.kind === "user_input") : -1
       const rows = cancel ? [cancel] : user < 0 ? batch : batch.slice(0, user + 1)
 
@@ -863,6 +920,22 @@ export namespace CollabMessage {
     })
   }
 
+  export function dropInstructions(agentId: string) {
+    Database.use((db) =>
+      db
+        .update(CollabMessageTable)
+        .set({ status: "dropped", claim_id: null, time_updated: Date.now() })
+        .where(
+          and(
+            eq(CollabMessageTable.recipient_agent_id, agentId),
+            eq(CollabMessageTable.kind, "parent_instruction"),
+            inArray(CollabMessageTable.status, ["pending", "processing"]),
+          ),
+        )
+        .run(),
+    )
+  }
+
   export function retry(claims: Claim[], wake = true) {
     if (!claims.length) return
     const now = Date.now()
@@ -983,19 +1056,52 @@ export namespace CollabMessage {
     )
   }
 
-  export function list(agentId: string, opts?: { kind?: CollabMsgKind; limit?: number }) {
+  export function list(
+    agentId: string,
+    opts?: {
+      kind?: CollabMsgKind
+      limit?: number
+      before?: string
+      latest?: boolean
+      sent?: boolean
+      run?: string
+      progress?: boolean
+    },
+  ) {
     const limit = opts?.limit ?? 200
     return Database.use((db) => {
-      const where = opts?.kind
-        ? and(eq(CollabMessageTable.recipient_agent_id, agentId), eq(CollabMessageTable.kind, opts.kind))
-        : eq(CollabMessageTable.recipient_agent_id, agentId)
-      return db
+      const order = opts?.latest ? desc : asc
+      const scope = eq(opts?.sent ? CollabMessageTable.sender_agent_id : CollabMessageTable.recipient_agent_id, agentId)
+      const cursor =
+        opts?.before &&
+        db
+          .select({ time: CollabMessageTable.time_created })
+          .from(CollabMessageTable)
+          .where(and(scope, eq(CollabMessageTable.id, opts.before)))
+          .get()
+      if (opts?.before && !cursor) return []
+      const where = and(
+        scope,
+        opts?.progress
+          ? inArray(CollabMessageTable.kind, ["child_progress", "child_attention", "child_milestone"])
+          : undefined,
+        opts?.kind ? eq(CollabMessageTable.kind, opts.kind) : undefined,
+        cursor && opts?.before
+          ? or(
+              lt(CollabMessageTable.time_created, cursor.time),
+              and(eq(CollabMessageTable.time_created, cursor.time), lt(CollabMessageTable.id, opts.before)),
+            )
+          : undefined,
+        opts?.run ? eq(CollabMessageTable.run_id, opts.run) : undefined,
+      )
+      const rows = db
         .select()
         .from(CollabMessageTable)
         .where(where)
-        .orderBy(asc(CollabMessageTable.time_created), asc(CollabMessageTable.id))
+        .orderBy(order(CollabMessageTable.time_created), order(CollabMessageTable.id))
         .limit(limit)
         .all()
+      return opts?.latest ? rows.reverse() : rows
     })
   }
 }

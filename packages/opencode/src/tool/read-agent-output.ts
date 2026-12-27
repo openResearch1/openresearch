@@ -1,6 +1,5 @@
 import z from "zod"
 import { Collab } from "@/collab"
-import { Session } from "@/session"
 import { MessageV2 } from "@/session/message-v2"
 import { Tool } from "./tool"
 import DESCRIPTION from "./read-agent-output.txt"
@@ -66,7 +65,13 @@ export const ReadAgentOutputTool = Tool.define("read_agent_output", async () => 
       }
 
       if (params.include_progress) {
-        const progressMsgs = Collab.listMessages(target.id, { kind: "child_progress", limit: 500 })
+        const progressMsgs = Collab.listMessages(target.id, {
+          progress: true,
+          sent: true,
+          run: target.run_id ?? undefined,
+          latest: true,
+          limit: 500,
+        })
         payload.progress = progressMsgs.map((m) => m.payload_json)
       }
 
@@ -91,9 +96,7 @@ export const ReadAgentOutputTool = Tool.define("read_agent_output", async () => 
  * text parts — e.g. streamed in chunks or interleaved with reasoning parts.
  */
 async function extractFullFinalText(sessionID: string): Promise<string> {
-  const msgs = await Session.messages({ sessionID })
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const msg = msgs[i]
+  for await (const msg of MessageV2.stream(sessionID)) {
     if (msg.info.role !== "assistant") continue
     const texts: string[] = []
     for (const part of msg.parts) {

@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto"
 
-import { and, asc, eq, gt, gte, inArray, isNull, ne, notInArray, sql } from "drizzle-orm"
+import { and, asc, eq, exists, gt, gte, inArray, isNull, ne, notInArray, or, sql } from "drizzle-orm"
 import { Database, NotFoundError } from "@/storage/db"
 import { Bus } from "@/bus"
 import { Identifier } from "@/id/id"
@@ -23,6 +23,7 @@ import type {
 } from "./types"
 import { DIRECT_MESSAGE_KINDS, WAKE_MESSAGE_KINDS } from "./types"
 import { CollabEvent } from "./events"
+import { CollabRun } from "./run"
 
 export namespace CollabAgentNode {
   const log = Log.create({ service: "collab.agent-node" })
@@ -524,6 +525,8 @@ export namespace CollabAgentNode {
       const promotedRow = promoted
         ? tx.select().from(CollabAgentTable).where(eq(CollabAgentTable.id, promoted.id)).get()
         : undefined
+      if (promotedRow) CollabRun.record(fromRow(promotedRow))
+      CollabRun.record(info)
 
       Database.effect(() => {
         if (promotedRow) {
@@ -585,12 +588,23 @@ export namespace CollabAgentNode {
     return rows.map(fromRow)
   }
 
-  export function loadActiveByProject(projectId: string): AgentInfo[] {
+  export function loadActiveByProject(projectId: string, scan = false): AgentInfo[] {
     const rows = Database.use((db) =>
       db
         .select()
         .from(CollabAgentTable)
-        .where(and(eq(CollabAgentTable.project_id, projectId), inArray(CollabAgentTable.status, ACTIVE_STATUSES)))
+        .where(and(
+          eq(CollabAgentTable.project_id, projectId),
+          inArray(CollabAgentTable.status, ACTIVE_STATUSES),
+          scan ? or(
+            sql`json_extract(${CollabAgentTable.spec_json}, '$.policy.supervision.notify_on_stall') = 1`,
+            exists(db.select({ id: CollabMessageTable.id }).from(CollabMessageTable).where(and(
+              eq(CollabMessageTable.recipient_agent_id, CollabAgentTable.id),
+              inArray(CollabMessageTable.status, ["pending", "processing"]),
+              inArray(CollabMessageTable.kind, [...WAKE_MESSAGE_KINDS, ...DIRECT_MESSAGE_KINDS]),
+            ))),
+          ) : undefined,
+        ))
         .orderBy(asc(CollabAgentTable.id))
         .all(),
     )
@@ -764,6 +778,7 @@ export namespace CollabAgentNode {
           .where(eq(CollabAgentTable.id, item.id))
           .returning()
           .get()
+        if (row && active) CollabRun.record(fromRow(row))
         return row ? [row] : []
       })
 
@@ -1060,6 +1075,7 @@ export namespace CollabAgentNode {
         .returning()
         .get()
       if (!updated) throw new NotFoundError({ message: `Agent not found: ${id}` })
+      CollabRun.record(fromRow(updated))
       return updated
     })
 
@@ -1111,13 +1127,20 @@ export namespace CollabAgentNode {
         if (!lease) return
       }
 
+      if (current.active_children > 0) return
+      if (input.status === "completed" && current.run_id && CollabRun.get(current.run_id)?.paused) return
       const pending = tx
         .select({ id: CollabMessageTable.id })
         .from(CollabMessageTable)
         .where(
           and(
             eq(CollabMessageTable.recipient_agent_id, current.id),
-            eq(CollabMessageTable.status, "pending"),
+            or(
+              eq(CollabMessageTable.status, "pending"),
+              input.status === "completed"
+                ? and(eq(CollabMessageTable.kind, "parent_instruction"), eq(CollabMessageTable.status, "processing"))
+                : undefined,
+            ),
             inArray(CollabMessageTable.kind, [...WAKE_MESSAGE_KINDS]),
           ),
         )
@@ -1125,20 +1148,22 @@ export namespace CollabAgentNode {
         .get()
       if (pending) return
 
-      const task = tx
-        .select({ id: ScheduledTaskTable.id })
-        .from(ScheduledTaskTable)
-        .where(
-          and(
-            eq(ScheduledTaskTable.agent_id, current.id),
-            eq(ScheduledTaskTable.status, "pending"),
-            eq(ScheduledTaskTable.mode, "collab"),
-            input.runId ? eq(ScheduledTaskTable.run_id, input.runId) : isNull(ScheduledTaskTable.run_id),
-          ),
-        )
-        .limit(1)
-        .get()
-      if (task) return
+      const tasks = and(
+        eq(ScheduledTaskTable.agent_id, current.id),
+        eq(ScheduledTaskTable.status, "pending"),
+        eq(ScheduledTaskTable.mode, "collab"),
+        input.runId ? eq(ScheduledTaskTable.run_id, input.runId) : isNull(ScheduledTaskTable.run_id),
+      )
+      const listeners = and(
+        eq(RemoteTaskListenerTable.agent_id, current.id),
+        eq(RemoteTaskListenerTable.mode, "collab"),
+        input.runId ? eq(RemoteTaskListenerTable.run_id, input.runId) : isNull(RemoteTaskListenerTable.run_id),
+      )
+      if (input.status === "completed") {
+        if (tx.select({ id: ScheduledTaskTable.id }).from(ScheduledTaskTable).where(tasks).limit(1).get()) return
+        if (tx.select({ id: RemoteTaskListenerTable.task_id }).from(RemoteTaskListenerTable).where(listeners).limit(1).get())
+          return
+      }
 
       const human = current.initiator === "human"
       const row = tx
@@ -1168,6 +1193,22 @@ export namespace CollabAgentNode {
         .get()
       if (!row) return
 
+      // Termination owns only this run's callbacks, not direct reminders or the remote jobs themselves.
+      CollabRun.record({
+        ...fromRow(current),
+        status: input.status,
+        time_ended: input.timeEnded,
+        error: input.error ?? null,
+        result: input.result ?? null,
+      })
+      if (input.status !== "completed") {
+        tx.update(ScheduledTaskTable)
+          .set({ status: "canceled", canceled_at: now, time_updated: now })
+          .where(tasks)
+          .run()
+        tx.delete(RemoteTaskListenerTable).where(listeners).run()
+      }
+
       tx.update(CollabMessageTable)
         .set({ status: "dropped", claim_id: null, time_updated: now })
         .where(
@@ -1181,7 +1222,7 @@ export namespace CollabAgentNode {
 
       let message: string | undefined
       const parent = input.parentId
-        ? tx.select({ status: CollabAgentTable.status }).from(CollabAgentTable).where(eq(CollabAgentTable.id, input.parentId)).get()
+        ? tx.select({ status: CollabAgentTable.status, run: CollabAgentTable.run_id }).from(CollabAgentTable).where(eq(CollabAgentTable.id, input.parentId)).get()
         : undefined
       if (!human && input.parentId && input.report && parent && isActive(parent.status)) {
         const existing = tx
@@ -1206,6 +1247,8 @@ export namespace CollabAgentNode {
               id: message,
               recipient_agent_id: input.parentId,
               sender_agent_id: input.id,
+              sender_run_id: input.runId,
+              recipient_run_id: parent.run,
               run_id: input.runId,
               kind: input.report.kind,
               payload_json: {
@@ -1334,6 +1377,8 @@ export namespace CollabAgentNode {
       }
 
       const info = fromRow(row)
+      if (promoted) CollabRun.record(fromRow(promoted))
+      CollabRun.record(info)
       Database.effect(() => {
         if (promoted) {
           const parent = fromRow(promoted)
@@ -1699,11 +1744,14 @@ export namespace CollabAgentNode {
         .run()
 
       const message = Identifier.ascending("collab_msg")
+      CollabRun.record(fromRow(row))
       tx.insert(CollabMessageTable)
         .values({
           id: message,
           recipient_agent_id: current.id,
-          sender_agent_id: null,
+          sender_agent_id: parent.id,
+          sender_run_id: parent.run_id,
+          recipient_run_id: run,
           run_id: run,
           kind: "user_input",
           payload_json: { text: input.prompt, model: input.model, messageId: Identifier.ascending("message") },
@@ -1734,7 +1782,7 @@ export namespace CollabAgentNode {
         Bus.publish(CollabEvent.MessagePosted, {
           messageId: message,
           recipientAgentId: info.id,
-          senderAgentId: null,
+          senderAgentId: parent.id,
           kind: "user_input",
         })
       })

@@ -68,7 +68,7 @@ export const DelegateAtomTool = Tool.define<typeof parameters, Metadata>("delega
               `status: ${result.status}`,
               "",
               "The Atom is running asynchronously. END YOUR TURN NOW and wait for the standard child callback.",
-              "Do not poll. If this run reports child_waiting, resume the Atom with the requested follow-up. After done/failed/canceled release, resume the Atom session again for new work.",
+              "Do not poll. On new information use steer_agent for this active run. Answer child_waiting with resume_agent. After release use delegate_atom for new work.",
             ].join("\n"),
       }
     } catch (err) {

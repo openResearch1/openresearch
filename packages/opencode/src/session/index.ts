@@ -762,7 +762,9 @@ export namespace Session {
     }
   }
 
-  export const updateMessage = fn(MessageV2.Info, async (msg) => {
+  export const updateMessage = fn(MessageV2.Info, async (msg) => storeMessage(msg))
+
+  export function storeMessage(msg: MessageV2.Info) {
     const time_created = msg.time.created
     const { id, sessionID, ...data } = msg
     Database.use((db) => {
@@ -782,7 +784,7 @@ export namespace Session {
       )
     })
     return msg
-  })
+  }
 
   export const removeMessage = fn(
     z.object({
@@ -831,7 +833,9 @@ export namespace Session {
 
   const UpdatePartInput = MessageV2.Part
 
-  export const updatePart = fn(UpdatePartInput, async (part) => {
+  export const updatePart = fn(UpdatePartInput, async (part) => storePart(part))
+
+  export function storePart(part: MessageV2.Part) {
     const { id, messageID, sessionID, ...data } = part
     const time = Date.now()
     Database.use((db) => {
@@ -852,7 +856,7 @@ export namespace Session {
       )
     })
     return part
-  })
+  }
 
   export const updatePartDelta = fn(
     z.object({

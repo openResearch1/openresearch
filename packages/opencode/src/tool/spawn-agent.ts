@@ -134,7 +134,8 @@ export const SpawnAgentTool = Tool.define("spawn_agent", async (ctx) => {
         },
         output: [
           `agent_id: ${info.id}`,
-          `session_id: ${info.session_id}`,
+            `session_id: ${info.session_id}`,
+            `run_id: ${info.run_id}`,
           `status: ${info.status}`,
           "",
           "IMPORTANT — the spawned agent is now running asynchronously in the background.",
@@ -144,7 +145,7 @@ export const SpawnAgentTool = Tool.define("spawn_agent", async (ctx) => {
           "  - DO NOT call `list_children` to check status.",
           "  - DO NOT call `bash sleep` or any other waiting workaround.",
           "  - DO NOT keep producing text or tool calls in this turn hoping to 'wait'.",
-          "Just stop. You will be re-woken with the result.",
+            "End this turn. On new information or child_attention, adjust a running direct child with steer_agent. Reports are not final results.",
           "",
           "If the eventual `child_done` summary is truncated (has a `[truncated]` marker)",
           "and you need the full text, call `read_agent_output(agent_id)` AFTER you've",

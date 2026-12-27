@@ -43,6 +43,8 @@ import { TaskTool } from "@/tool/task"
 import { Tool } from "@/tool/tool"
 import { PermissionNext } from "@/permission/next"
 import { SessionStatus } from "./status"
+import { SessionOwnership } from "./ownership"
+import { SessionSteering } from "./steering"
 import { LLM } from "./llm"
 import { iife } from "@/util/iife"
 import { Shell } from "@/shell/shell"
@@ -51,6 +53,7 @@ import { assertExperimentReady } from "./experiment-guard"
 import { Workflow } from "@/workflow"
 import { Collab } from "@/collab"
 import { CollabAgentNode } from "@/collab/agent-node"
+import { CollabCheckpoint } from "@/collab/checkpoint"
 import { SshTool } from "@/tool/ssh"
 import { ExperimentRemoteTaskStartTool } from "@/tool/experiment-remote-task"
 import { Database } from "@/storage/db"
@@ -89,6 +92,7 @@ export namespace SessionPrompt {
         string,
         {
           abort: AbortController
+          steering?: SessionSteering.Info
           callbacks: {
             resolve(input: MessageV2.WithParts): void
             reject(reason?: any): void
@@ -187,6 +191,14 @@ export namespace SessionPrompt {
   })
   export type PromptInput = z.infer<typeof PromptInput>
 
+  export function steer(
+    sessionID: string,
+    target: z.infer<typeof SessionSteering.Target>,
+    input: Pick<PromptInput, "parts" | "messageID">,
+  ) {
+    return state()[sessionID]?.steering?.enqueue(target, input) ?? false
+  }
+
   export const prompt = fn(PromptInput, async (input) => {
     const session = await Session.get(input.sessionID)
     input = { ...input, agent: await ResearchSessionAgent.resolve(input) }
@@ -269,7 +281,7 @@ export namespace SessionPrompt {
       return message
     }
 
-    return loop({ sessionID: input.sessionID })
+    return loop({ sessionID: input.sessionID, steerable: message.info.format?.type !== "json_schema" })
   })
 
   export async function resolvePromptParts(template: string): Promise<PromptInput["parts"]> {
@@ -359,6 +371,7 @@ export namespace SessionPrompt {
   export const LoopInput = z.object({
     sessionID: Identifier.schema("session"),
     resume_existing: z.boolean().optional(),
+    steerable: z.boolean().optional(),
   })
   export const loop = fn(LoopInput, async (input) => {
     const { sessionID, resume_existing } = input
@@ -383,13 +396,27 @@ export namespace SessionPrompt {
     let structuredOutput: unknown | undefined
 
     let step = 0
+    const checkpoint = CollabCheckpoint.current(sessionID)
     let workflowNudge: WorkflowNudge | undefined
     const session = await Session.get(sessionID)
+    const run = state()[sessionID]
+    const steering =
+      input.steerable && !checkpoint && !session.collabPeer && SessionOwnership.owns(sessionID, "human")
+        ? SessionSteering.create(sessionID, abort)
+        : undefined
+    if (steering && !abort.aborted) run.steering = steering
     while (true) {
-      SessionStatus.set(sessionID, { type: "busy" })
-      log.info("loop", { step, sessionID })
       if (abort.aborted) break
-      let msgs = await MessageV2.filterCompacted(MessageV2.stream(sessionID))
+      SessionStatus.set(sessionID, { type: "busy", steering: steering?.status() })
+      log.info("loop", { step, sessionID })
+      let msgs = await MessageV2.filterCompacted(MessageV2.stream(sessionID, { signal: abort }))
+      if (abort.aborted) break
+      // Reused Atom/Experiment sessions retain history, but instructions belong only to their delegated run.
+      for (const msg of msgs) {
+        if (msg.info.role === "user" && msg.parts.some((part) => part.type === "collab_instruction" && part.runID !== checkpoint?.run)) {
+          msg.parts = msg.parts.filter((part) => part.type !== "collab_instruction" || part.runID === checkpoint?.run)
+        }
+      }
 
       let lastUser: MessageV2.User | undefined
       let lastAssistant: MessageV2.Assistant | undefined
@@ -410,6 +437,41 @@ export namespace SessionPrompt {
 
       if (!lastUser) throw new Error("No user message found in stream. This should never happen.")
       let activeWorkflow = Workflow.active(sessionID)
+      // Drain before testing for a finished turn, including a final text-only response.
+      // Only the active loop writes history, using its own agent, model and permissions.
+      if (!tasks.length && steering?.pending() && activeWorkflow?.status !== "waiting_interaction") {
+        for (const { parts, messageID } of steering.drain()) {
+          if (abort.aborted) break
+          await createUserMessage({ ...lastUser, parts }, { abort, messageID }).catch((err) => {
+            if (abort.aborted) return
+            Bus.publish(Session.Event.Error, {
+              sessionID,
+              error: new NamedError.Unknown({ message: String(err) }).toObject(),
+            })
+          })
+        }
+        continue
+      }
+      // Let the owning Collab runner deliver the report batch before the next inference.
+      // Do not split a pending task, structured response or user interaction.
+      if (
+        step > 0 &&
+        lastAssistant?.finish === "tool-calls" &&
+        !lastAssistant.error &&
+        !tasks.length &&
+        lastUser.format?.type !== "json_schema" &&
+        activeWorkflow?.status !== "waiting_interaction" &&
+        Collab.hasPendingReport(sessionID)
+      ) break
+      // Only the current runner can append. Read again before testing for a finished turn.
+      const instructions = checkpoint
+        ? msgs.flatMap((msg) => msg.parts.flatMap((part) => (part.type === "collab_instruction" ? [part.instructionID] : [])))
+        : []
+      if (
+        !tasks.length &&
+        activeWorkflow?.status !== "waiting_interaction" &&
+        checkpoint?.inject(lastUser, new Set(instructions))
+      ) continue
       if (
         lastUser.agent === "experiment" &&
         activeWorkflow &&
@@ -552,11 +614,16 @@ export namespace SessionPrompt {
             })
           },
         }
-        const result = await taskTool.execute(taskArgs, taskCtx).catch((error) => {
-          executionError = error
-          log.error("subtask execution failed", { error, agent: task.agent, description: task.description })
-          return undefined
-        })
+        const result = await Promise.resolve()
+          .then(() => {
+            checkpoint?.tool()
+            return taskTool.execute(taskArgs, taskCtx)
+          })
+          .catch((error) => {
+            executionError = error
+            log.error("subtask execution failed", { error, agent: task.agent, description: task.description })
+            return undefined
+          })
         const attachments = result?.attachments?.map((attachment) => ({
           ...attachment,
           id: Identifier.ascending("part"),
@@ -724,10 +791,12 @@ export namespace SessionPrompt {
         sessionID: sessionID,
         model,
         abort,
+        checkpoint: checkpoint ?? steering,
+        instructions,
         interactive: !session.collabPeer,
-        retry: session.collabPeer
+        retry: checkpoint?.retry || session.collabPeer
           ? {
-              count: 3,
+              count: checkpoint?.retry ? 1 : 3,
               deadline: Date.now() + 60_000,
               delay: 30_000,
             }
@@ -745,6 +814,7 @@ export namespace SessionPrompt {
         model,
         tools: lastUser.tools,
         processor,
+        steering,
         bypassAgentCheck,
         messages: msgs,
       })
@@ -837,6 +907,7 @@ export namespace SessionPrompt {
         toolChoice: format.type === "json_schema" ? "required" : undefined,
       })
 
+      checkpoint?.usage(processor.message)
       const workflowStay = (await MessageV2.parts(processor.message.id)).some((part) => {
         if (part.type !== "tool") return false
         if (part.tool !== "workflow") return false
@@ -868,6 +939,7 @@ export namespace SessionPrompt {
       }
 
       if (workflowState === "running") {
+        if (steering?.pending() && result === "continue") continue
         const async = Collab.workflowAsyncState(sessionID)
         if (async.hasRunningChildren || async.hasPendingWakeMessages || async.hasRemoteTaskListeners) {
           break
@@ -923,6 +995,8 @@ export namespace SessionPrompt {
       }
       continue
     }
+    // Close admission synchronously with the exit decision, before awaiting history.
+    if (steering) run.steering = undefined
     SessionCompaction.prune({ sessionID })
     for await (const item of MessageV2.stream(sessionID)) {
       if (item.info.role === "user") continue
@@ -988,12 +1062,15 @@ export namespace SessionPrompt {
     session: Session.Info
     tools?: Record<string, boolean>
     processor: SessionProcessor.Info
+    steering?: SessionSteering.Info
     bypassAgentCheck: boolean
     messages: MessageV2.WithParts[]
   }) {
     using _ = log.time("resolveTools")
     const tools: Record<string, AITool> = {}
+    const checkpoint = CollabCheckpoint.current(input.session.id)
     const controlled = CollabAgentNode.controlled(input.session.id)
+    const node = Collab.getBySession(input.session.id)
     const experimentPlan = input.agent.name === "plan" && !!ExperimentWorkspace.resolve(input.session.id)
 
     const inputRecord = (value: unknown) => {
@@ -1027,6 +1104,7 @@ export namespace SessionPrompt {
         })
       },
       async ask(req) {
+        checkpoint?.gate()
         const ruleset = experimentPlan
           ? PermissionNext.merge(input.session.permission ?? [], input.agent.permission)
           : PermissionNext.merge(input.agent.permission, input.session.permission ?? [])
@@ -1058,12 +1136,14 @@ export namespace SessionPrompt {
         })
         if (!input.session.collabPeer) {
           await pending
+          checkpoint?.gate()
           return
         }
         const stop = () => void PermissionNext.rejectSession(input.session.id)
         options.abortSignal?.addEventListener("abort", stop, { once: true })
         try {
           await pending
+          checkpoint?.gate()
         } finally {
           options.abortSignal?.removeEventListener("abort", stop)
         }
@@ -1078,6 +1158,9 @@ export namespace SessionPrompt {
       if ((input.session.collabPeer || controlled) && item.id === "question") continue
       if (controlled && item.id === "plan_exit") continue
       if (item.id === "spawn_agent" && !CollabAgentNode.canSpawn(input.session.id)) continue
+      if (item.id === "report_parent" && (!node?.parent_agent_id || node.initiator !== "agent")) continue
+      if (item.id === "delegate_experiment" &&
+        (input.agent.name !== "research" || (await ResearchSessionAgent.policy(input.session.id))?.kind !== "atom")) continue
       if (item.id === "task" && !CollabAgentNode.canTask(input.session.id)) continue
       if (item.id === "workflow" && CollabAgentNode.spawnContext(input.session.id).controller) continue
       const schema = ProviderTransform.schema(input.model, z.toJSONSchema(item.parameters))
@@ -1097,6 +1180,8 @@ export namespace SessionPrompt {
               args,
             },
           )
+          checkpoint?.tool()
+          input.steering?.tool(options.abortSignal)
           const result = await item.execute(args, ctx)
           const output = {
             ...result,
@@ -1151,6 +1236,8 @@ export namespace SessionPrompt {
           always: ["*"],
         })
 
+        checkpoint?.tool()
+        input.steering?.tool(opts.abortSignal)
         const result = await execute(args, opts)
 
         await Plugin.trigger(
@@ -1250,7 +1337,7 @@ export namespace SessionPrompt {
     )
   }
 
-  async function createUserMessage(input: PromptInput) {
+  async function createUserMessage(input: PromptInput, delivery?: { abort: AbortSignal; messageID?: string }) {
     const agent = await Agent.get(input.agent ?? (await Agent.defaultAgent()))
 
     const model = input.model ?? agent.model ?? (await lastModel(input.sessionID))
@@ -1608,6 +1695,15 @@ export namespace SessionPrompt {
       },
     )
 
+    if (delivery) {
+      delivery.abort.throwIfAborted()
+      if (!SessionOwnership.owns(input.sessionID, "human")) throw new Error("Run ownership changed")
+      // Parts arrive over SSE separately; keep the preview until the entire message is available.
+      if (delivery.messageID) {
+        info.clientMessageID = delivery.messageID
+        info.initialPartCount = parts.length
+      }
+    }
     await Session.updateMessage(info)
     for (const part of parts) {
       await Session.updatePart(part)

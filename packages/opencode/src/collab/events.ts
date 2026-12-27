@@ -77,6 +77,25 @@ export namespace CollabEvent {
     }),
   )
 
+  export const Control = BusEvent.define(
+    "collab.run.control",
+    z.object({
+      agentId: z.string(),
+      runId: z.string(),
+      action: z.enum(["urgent", "pause", "unpause"]),
+    }),
+  )
+
+  export const Injected = BusEvent.define(
+    "collab.message.injected",
+    z.object({
+      agentId: z.string(),
+      runId: z.string(),
+      messageId: z.string(),
+      deliveryId: z.string(),
+    }),
+  )
+
   /**
    * Fired each time CollabAutoWake finishes a collab or direct drive cycle
    * for a root agent and releases its inflight lock. External waiters (e.g.

@@ -20,6 +20,8 @@ export type ChildReturnKind =
   | "child_failed"
   | "child_waiting"
   | "child_progress"
+  | "child_milestone"
+  | "child_attention"
   | "remote_task_terminal"
   | "scheduled_task_due"
   | "cancel"
@@ -85,7 +87,7 @@ export function buildChildWaitingPart(p: ChildWaitingPayload): ReturnPartDraft {
   const body = [
     p.message ?? "The child agent is waiting for input.",
     "",
-    `Resume it with: resume_agent(agent_id=${p.childAgentId}, prompt=<your answer>)`,
+    `Resume it with: resume_agent(agent_id=${p.childAgentId}, ${p.waitMessageId ? `wait_message_id=${p.waitMessageId}, ` : ""}prompt=<your answer>)`,
   ].join("\n")
   return {
     type: "collab_return",
@@ -118,6 +120,19 @@ export function buildChildProgressPart(p: ChildProgressPayload): ReturnPartDraft
     childSessionId: childSessionIdForAgent(p.childAgentId),
     headline: `${p.childName ?? p.childAgentId} · step ${p.turn}${tools}`,
     body: "",
+  }
+}
+
+export function buildReport(kind: "child_milestone" | "child_attention", p: ChildProgressPayload): ReturnPartDraft {
+  return {
+    type: "collab_return",
+    kind,
+    childAgentId: p.childAgentId,
+    childName: p.childName,
+    childSessionId: childSessionIdForAgent(p.childAgentId),
+    headline: `${p.childName} (${p.childAgentId}, run ${p.runId}) · ${kind === "child_attention" ? "needs attention" : "milestone"}`,
+    body: p.assistant_text,
+    payload: { runId: p.runId },
   }
 }
 
@@ -173,6 +188,17 @@ export function finalizeParts(parts: PromptPartDraft[]): PromptPartDraft[] {
 }
 
 export function matchParts(stored: { type: string; [key: string]: unknown }[], drafts: PromptPartDraft[]) {
+  // Prompt mode reminders are appended to a user turn after initial delivery, including on Experiments.
+  stored = stored.filter(
+    (part) =>
+      !(
+        part.type === "text" &&
+        part.synthetic &&
+        typeof part.metadata === "object" &&
+        part.metadata &&
+        "modeReminder" in part.metadata
+      ),
+  )
   if (stored.length !== drafts.length) return false
   return drafts.every((draft, index) => {
     const part = stored[index]

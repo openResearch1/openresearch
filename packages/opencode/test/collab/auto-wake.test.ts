@@ -15,6 +15,7 @@ import { Collab } from "../../src/collab"
 import { CollabAutoWake } from "../../src/collab/auto-wake"
 import { CollabEvent } from "../../src/collab/events"
 import { CollabLoop } from "../../src/collab/loop"
+import { CollabInbox } from "../../src/collab/inbox"
 import { CollabDelivery } from "../../src/collab/delivery"
 import { CollabSupervisor } from "../../src/collab/supervisor"
 import { buildChildDonePart, finalizeParts } from "../../src/collab/return-parts"
@@ -590,14 +591,14 @@ describe("CollabAutoWake confirms callback delivery", () => {
       fn: async () => {
         CollabAutoWake.ensure()
         const item = await tree("callback-crash")
-        const original = CollabLoop.collapseProgress
+        const original = CollabInbox.plan
         let crashed = false
-        const collapse = spyOn(CollabLoop, "collapseProgress").mockImplementation((msgs, strategy) => {
+        const collapse = spyOn(CollabInbox, "plan").mockImplementation((node, msgs) => {
           if (!crashed) {
             crashed = true
             throw new Error("delivery crashed")
           }
-          return original(msgs, strategy)
+          return original(node, msgs)
         })
         const prompt = spyOn(SessionPrompt, "prompt").mockImplementation(
           (async (input: SessionPrompt.PromptInput) =>

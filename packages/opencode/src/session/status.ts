@@ -4,6 +4,7 @@ import { Instance } from "@/project/instance"
 import z from "zod"
 
 export namespace SessionStatus {
+  const steering = z.object({ runID: z.string(), pending: z.number() }).optional()
   export const Info = z
     .union([
       z.object({
@@ -11,12 +12,14 @@ export namespace SessionStatus {
       }),
       z.object({
         type: z.literal("retry"),
+        steering,
         attempt: z.number(),
         message: z.string(),
         next: z.number(),
       }),
       z.object({
         type: z.literal("busy"),
+        steering,
       }),
     ])
     .meta({
@@ -66,6 +69,11 @@ export namespace SessionStatus {
     if (status.type === "idle") {
       delete state()[sessionID]
     } else {
+      // Processor start/retry events belong to the same loop until it goes idle.
+      const previous = get(sessionID)
+      if (!status.steering && previous.type !== "idle" && previous.steering) {
+        status = { ...status, steering: previous.steering }
+      }
       state()[sessionID] = status
     }
     Bus.publish(Event.Status, {

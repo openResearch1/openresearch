@@ -89,6 +89,7 @@ export namespace Agent {
       scheduled_task_create: "deny",
       scheduled_task_list: "deny",
       scheduled_task_cancel: "deny",
+      delegate_experiment: "deny",
       // mirrors github.com/github/gitignore Node.gitignore pattern for .env files
       read: {
         "*": "allow",
@@ -216,6 +217,7 @@ export namespace Agent {
             "*": "deny",
             experiment_query: "allow",
             ssh: "allow",
+            report_parent: "allow",
             huggingface_search: "allow",
             modelscope_search: "allow",
             experiment_remote_task_start: "allow",
@@ -242,6 +244,7 @@ export namespace Agent {
             "*": "deny",
             experiment_query: "allow",
             ssh: "allow",
+            report_parent: "allow",
             project_runtime_server_query: "allow",
             project_runtime_ensure: "allow",
             project_runtime_env_query: "allow",
@@ -272,6 +275,7 @@ export namespace Agent {
             cancel_agent: "allow",
             resume_agent: "allow",
             delegate_atom: "allow",
+            delegate_experiment: "allow",
             research_path: "allow",
             research_code_query: "allow",
             research_code_branch_query: "allow",
@@ -313,6 +317,8 @@ export namespace Agent {
             list_children: "allow",
             cancel_agent: "allow",
             resume_agent: "allow",
+            steer_agent: "allow",
+            pause_agent: "allow",
             read_agent_output: "allow",
             research_path: "allow",
           }),
@@ -417,6 +423,7 @@ export namespace Agent {
             webfetch: "allow",
             websearch: "allow",
             codesearch: "allow",
+            report_parent: "allow",
             read: "allow",
             external_directory: {
               "*": "ask",

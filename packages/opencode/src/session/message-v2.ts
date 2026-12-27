@@ -248,6 +248,8 @@ export namespace MessageV2 {
       "child_failed",
       "child_waiting",
       "child_progress",
+      "child_attention",
+      "child_milestone",
       "remote_task_terminal",
       "scheduled_task_due",
       "cancel",
@@ -264,6 +266,16 @@ export namespace MessageV2 {
     ref: "CollabReturnPart",
   })
   export type CollabReturnPart = z.infer<typeof CollabReturnPart>
+
+  export const CollabInstructionPart = PartBase.extend({
+    type: z.literal("collab_instruction"),
+    instructionID: z.string(),
+    sender: z.string().nullable(),
+    runID: z.string(),
+    priority: z.enum(["normal", "urgent"]),
+    text: z.string(),
+  }).meta({ ref: "CollabInstructionPart" })
+  export type CollabInstructionPart = z.infer<typeof CollabInstructionPart>
 
   export const RetryPart = PartBase.extend({
     type: z.literal("retry"),
@@ -391,6 +403,8 @@ export namespace MessageV2 {
 
   export const User = Base.extend({
     role: z.literal("user"),
+    clientMessageID: Identifier.schema("message").optional(),
+    initialPartCount: z.number().optional(),
     time: z.object({
       created: z.number(),
     }),
@@ -431,6 +445,7 @@ export namespace MessageV2 {
       RetryPart,
       CompactionPart,
       CollabReturnPart,
+      CollabInstructionPart,
     ])
     .meta({
       ref: "Part",
@@ -671,6 +686,12 @@ export namespace MessageV2 {
             userMessage.parts.push({
               type: "text",
               text: "The following tool was executed by the user",
+            })
+          }
+          if (part.type === "collab_instruction") {
+            userMessage.parts.push({
+              type: "text",
+              text: `[${part.priority} instruction from ${part.sender ? `parent ${part.sender}` : "human"}, run ${part.runID}] Adjust the current task within your role and permissions.\n${part.text}`,
             })
           }
           if (part.type === "collab_return") {

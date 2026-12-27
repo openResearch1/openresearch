@@ -3,10 +3,10 @@ Continue a peer agent with a new instruction.
 Use this when a peer is idle, running, blocked, waiting for your input (`child_waiting`), or when you want a finished peer to continue working on something. The peer continues in its original session (full history preserved), consumes your prompt as its next user message, and posts `child_done` to your inbox when finished.
 
 Rules:
-- If the target is busy, the instruction is queued and consumed after the current turn finishes.
+- Use steer_agent for running or blocked direct children (including leased Atoms). For compatibility a running ordinary child receives a steering message before its next inference, without changing model or run.
 - If the target is `idle`, the instruction starts a parent-owned turn and wakes it.
 - Experiment agents are always recovered in their original session. A missing or finalized Atom parent is repaired before resume; do not spawn a replacement Experiment agent.
-- The peer keeps its original agent type and history. It follows the model sending this instruction and persists the selected model for later turns. If that model is unavailable, the framework falls back to the peer's previous model and other available models.
+- When resuming an idle, waiting or finished peer, the original agent type and history are preserved. It follows the sending model when available. For a released Atom use delegate_atom.
 
 Parameters:
 - agent_id: the target peer's id (get from `child_waiting`, `child_done`, `list_children`, or the session's collab agent record).
