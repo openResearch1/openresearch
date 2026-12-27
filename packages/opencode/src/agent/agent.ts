@@ -209,7 +209,7 @@ export namespace Agent {
       experiment_resource_prepare: {
         name: "experiment_resource_prepare",
         description:
-          "Remote resource agent. Reuses, repairs, acquires, prepares, verifies, and records an unresolved experiment resource batch.",
+          "Prepares and verifies experiment resources on the target server, using local staging or transfer when useful.",
         options: {},
         permission: PermissionNext.merge(
           defaults,
@@ -218,6 +218,8 @@ export namespace Agent {
             experiment_query: "allow",
             ssh: "allow",
             report_parent: "allow",
+            bash: "allow",
+            external_directory: { [path.join(Global.Path.staging, "*")]: "allow" },
             huggingface_search: "allow",
             modelscope_search: "allow",
             experiment_remote_task_start: "allow",

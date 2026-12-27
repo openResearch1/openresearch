@@ -267,6 +267,11 @@ export const ExperimentRemoteTaskGetTool = Tool.define("experiment_remote_task_g
         : state || (task.status === "pending" ? "starting" : task.status === "running" ? "unknown" : "stopped")
     const tail = inspection?.result.ok ? inspection.meta.tail.split("\n").slice(-20).join("\n") : ""
     const error = task.status === "failed" || task.status === "crashed" ? task.error_message : null
+    const terminal = ExperimentRemoteTask.isTerminal(task.status)
+    if (terminal) {
+      const node = Collab.getBySession(ctx.sessionID)
+      if (node) ExperimentRemoteTaskListener.consume({ taskId: task.task_id, agentId: node.id })
+    }
 
     return {
       title: listening ? `Listening: ${task.title}` : `Remote task: ${task.title}`,
@@ -307,7 +312,7 @@ export const ExperimentRemoteTaskGetTool = Tool.define("experiment_remote_task_g
         listening,
         duplicate,
         recipientAgentId: recipient,
-        terminal: ExperimentRemoteTask.isTerminal(task.status),
+        terminal,
         phase: listening ? "listening_terminal" : waited ? "terminal" : "inspected",
         screen,
         screenLine: inspection?.meta.screenLine ?? "",

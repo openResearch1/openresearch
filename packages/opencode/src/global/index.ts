@@ -18,6 +18,7 @@ export namespace Global {
       return process.env.OPENCODE_TEST_HOME || os.homedir()
     },
     data,
+    staging: path.join(data, "resource-staging"),
     bin: path.join(data, "bin"),
     log: path.join(data, "log"),
     cache,
@@ -28,6 +29,7 @@ export namespace Global {
 
 await Promise.all([
   fs.mkdir(Global.Path.data, { recursive: true }),
+  fs.mkdir(Global.Path.staging, { recursive: true, mode: 0o700 }),
   fs.mkdir(Global.Path.config, { recursive: true }),
   fs.mkdir(Global.Path.state, { recursive: true }),
   fs.mkdir(Global.Path.log, { recursive: true }),

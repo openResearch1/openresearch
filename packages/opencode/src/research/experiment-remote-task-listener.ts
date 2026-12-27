@@ -1,5 +1,5 @@
-import { and, Database, eq, inArray } from "@/storage/db"
-import { CollabAgentTable } from "@/collab/collab.sql"
+import { and, Database, eq, inArray, sql } from "@/storage/db"
+import { CollabAgentTable, CollabMessageTable } from "@/collab/collab.sql"
 import { CollabAgentNode } from "@/collab/agent-node"
 import { CollabMessage } from "@/collab/message"
 import type { RemoteTaskTerminalPayload } from "@/collab/types"
@@ -61,6 +61,30 @@ export namespace ExperimentRemoteTaskListener {
         })
         .run()
       return { listening: true as const, duplicate: false, task }
+    })
+  }
+
+  export function consume(input: { taskId: string; agentId: string }) {
+    Database.transaction((tx) => {
+      tx.delete(RemoteTaskListenerTable)
+        .where(
+          and(eq(RemoteTaskListenerTable.task_id, input.taskId), eq(RemoteTaskListenerTable.agent_id, input.agentId)),
+        )
+        .run()
+
+      // The inspection itself may have queued a callback before returning the terminal status.
+      const now = Date.now()
+      tx.update(CollabMessageTable)
+        .set({ status: "consumed", time_consumed: now, time_updated: now })
+        .where(
+          and(
+            eq(CollabMessageTable.recipient_agent_id, input.agentId),
+            eq(CollabMessageTable.status, "pending"),
+            inArray(CollabMessageTable.kind, ["remote_task_terminal", "session_remote_task_terminal"]),
+            sql`json_extract(${CollabMessageTable.payload_json}, '$.taskId') = ${input.taskId}`,
+          ),
+        )
+        .run()
     })
   }
 

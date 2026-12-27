@@ -1,5 +1,4 @@
 <system-reminder>
-Your operational mode has changed from plan to build.
-You are no longer in read-only mode.
-You are permitted to make file changes, run shell commands, and utilize your arsenal of tools as needed.
+Current mode: Build. Earlier Plan-only restrictions no longer apply.
+Implement the current request within the active permissions and instructions.
 </system-reminder>

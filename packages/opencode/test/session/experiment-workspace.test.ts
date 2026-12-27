@@ -1,6 +1,7 @@
 import path from "path"
 import { describe, expect, test } from "bun:test"
 import { CollabAgentNode } from "../../src/collab/agent-node"
+import { Global } from "../../src/global"
 import { Identifier } from "../../src/id/id"
 import { Instance } from "../../src/project/instance"
 import { ExperimentExecutionWatch } from "../../src/research/experiment-execution-watch"
@@ -163,7 +164,10 @@ describe("session.experiment-workspace", () => {
         expect(planning).toContain("All files are read-only unless the user explicitly requests plan persistence")
         expect(planning).not.toContain("## Experiment code editing")
         expect(ExperimentWorkspace.prompt(root, "project_runtime_env_setup")).toBe(workspace)
-        expect(ExperimentWorkspace.prompt(root, "experiment_resource_prepare")).toBe(workspace)
+        const staging = path.join(Global.Path.data, "resource-staging", exp)
+        expect(ExperimentWorkspace.prompt(peer, "experiment_resource_prepare")).toBe(
+          `${workspace}\n\n<resource-staging localPath=${JSON.stringify(staging)} />`,
+        )
         expect(ExperimentWorkspace.prompt(Identifier.descending("session"), "experiment")).toBeUndefined()
         expect(ExperimentWorkspace.resolve(peer)).toMatchObject({
           exp_id: exp,

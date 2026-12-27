@@ -1,4 +1,7 @@
+import path from "path"
+
 import { CollabAgentNode } from "@/collab/agent-node"
+import { Global } from "@/global"
 import { ExperimentTable } from "@/research/research.sql"
 import { Database, eq } from "@/storage/db"
 import PROMPT_EXPERIMENT_CODE from "./prompt/experiment-code-editing.txt"
@@ -40,7 +43,11 @@ export namespace ExperimentWorkspace {
     if (agent === "plan") {
       return `<experiment-workspace code_path=${JSON.stringify(experiment.code_path)} exp_plan_path=${JSON.stringify(experiment.exp_plan_path)}>Use code_path for read-only experiment inspection. All files are read-only unless the user explicitly requests plan persistence; then only exp_plan_path may be edited.</experiment-workspace>`
     }
-    if (agent === "project_runtime_env_setup" || agent === "experiment_resource_prepare") return workspace
+    if (agent === "experiment_resource_prepare") {
+      const staging = path.join(Global.Path.staging, experiment.exp_id)
+      return `${workspace}\n\n<resource-staging localPath=${JSON.stringify(staging)} />`
+    }
+    if (agent === "project_runtime_env_setup") return workspace
     return [workspace, PROMPT_EXPERIMENT_CODE].join("\n\n")
   }
 }

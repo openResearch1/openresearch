@@ -10,4 +10,4 @@
 - Run independent inspections in parallel and dependent operations sequentially.
 - Do not create or run local unit or integration tests unless the user explicitly requests them. Do not locally execute commands that depend on the experiment runtime, environment, accelerators, models, or datasets.
 - Limit local validation to source inspection, diff review, and dependency-free syntax or static checks that are already available. A missing local experiment runtime is not a blocker and must not trigger local environment setup.
-- Perform executable validation through the remote smoke test and remote experiment run. Implementation agents must inspect the final diff, retain only changes required by the experiment, and leave staging and commits to `experiment_commit`.
+- Perform executable validation remotely. Smoke tests are optional and must use the managed remote task mechanism when performed. Implementation agents must inspect the final diff, retain only changes required by the experiment, and leave staging and commits to `experiment_commit`.

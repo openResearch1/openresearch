@@ -50,9 +50,9 @@ After planning, query environment and resource inventory for the configured serv
 
 - Start every long remote operation with `experiment_remote_task_start`. Pass the unattended business command or multiline shell script directly. Business-owned heredocs, tee, and redirection are allowed; never add SSH transport, screen/nohup detachment, polling, sleep, or tee/redirection solely for the managed task log.
 - Inspect the exact task ID with `experiment_remote_task_get`: before `listenForTerminal`, always use `waitForTerminal` with a finite `waitTimeoutMs` to confirm the task started and is running correctly. If it remains healthy after the timeout, register `listenForTerminal` in a separate call, then end the current turn.
-- Before the full experiment, run a small remote smoke test that validates startup, dependencies, data access, the core execution path, and output writing; manage it with the same `experiment_remote_task_start` and `waitForTerminal` flow.
+- Use your judgment to decide whether a remote smoke test is worthwhile before the full experiment, considering execution cost, uncertainty, and prior successful runs. If you perform a smoke test, always manage it with the same `experiment_remote_task_start` and `waitForTerminal` flow.
 - On wake, inspect the exact task again, then analyze its final logs and artifacts.
-- After a failed smoke test or recoverable run, diagnose from its logs, delegate the diagnosed code correction when needed, commit and sync it, then repeat the smoke test and retry automatically. Preserve every failed attempt and stop only at a concrete unrecoverable blocker.
+- After a failed smoke test or recoverable run, diagnose from its logs, delegate the diagnosed code correction when needed, commit and sync it, then retry automatically, repeating the smoke test only when useful. Preserve every failed attempt and stop only at a concrete unrecoverable blocker.
 - Use `scheduled_task_create` only for time-based wake-ups, such as analyzing experiment metrics later, not for remote task completion.
 
 ## Completion

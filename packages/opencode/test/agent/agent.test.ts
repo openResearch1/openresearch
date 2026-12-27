@@ -3,6 +3,7 @@ import path from "path"
 import { tmpdir } from "../fixture/fixture"
 import { Instance } from "../../src/project/instance"
 import { Agent } from "../../src/agent/agent"
+import { Global } from "../../src/global"
 import { PermissionNext } from "../../src/permission/next"
 
 // Helper to evaluate permission for a tool with wildcard pattern
@@ -264,6 +265,12 @@ test("experiment subagents keep focused permissions and contracts", async () => 
       expect(evalPerm(env, "glob")).toBe("deny")
       expect(evalPerm(env, "grep")).toBe("deny")
       expect(evalPerm(resource, "question")).toBe("deny")
+      expect(evalPerm(resource, "bash")).toBe("allow")
+      const staging = path.join(Global.Path.staging, "exp_test", "*")
+      expect(PermissionNext.evaluate("external_directory", staging, resource!.permission).action).toBe("allow")
+      expect(PermissionNext.evaluate("external_directory", path.join(tmp.path, "*"), resource!.permission).action).toBe(
+        "deny",
+      )
       expect(evalPerm(commit, "remote_terminal_start")).toBe("deny")
       expect(env?.prompt).toContain("Run Prefix")
       expect(env?.prompt).toContain("code already synced")
@@ -828,11 +835,14 @@ test("defaultAgent throws when default_agent points to non-existent agent", asyn
   })
 })
 
-test("defaultAgent returns plan when build is disabled and default_agent not set", async () => {
+test("defaultAgent returns plan when build and research modes are disabled", async () => {
   await using tmp = await tmpdir({
     config: {
       agent: {
         build: { disable: true },
+        experiment: { disable: true },
+        research: { disable: true },
+        research_idea: { disable: true },
       },
     },
   })
@@ -851,6 +861,10 @@ test("defaultAgent throws when all primary agents are disabled", async () => {
     config: {
       agent: {
         build: { disable: true },
+        experiment: { disable: true },
+        research: { disable: true },
+        research_idea: { disable: true },
+        deep_research: { disable: true },
         plan: { disable: true },
       },
     },

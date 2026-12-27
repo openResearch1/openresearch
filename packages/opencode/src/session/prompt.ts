@@ -1717,53 +1717,55 @@ export namespace SessionPrompt {
 
   function experimentPlanReminder(plan: string | null) {
     const access = plan
-      ? `Only when the user explicitly requests plan persistence may you modify ${JSON.stringify(plan)} with an exposed edit-family tool. Never edit any other file or use shell commands to write files.`
-      : "This experiment has no exp_plan_path, so no file may be edited."
+      ? "Only if explicitly requested, save the plan to exp_plan_path using an edit tool, never shell writes."
+      : "No plan file is configured; do not modify files."
     return `<system-reminder>
-Experiment Plan mode is active. Do not implement or execute the plan. All files and experiment state are read-only by default.
+Current mode: Experiment Plan. Inspect and plan only; do not implement or run experiments.
 ${access}
-Return a concise plan in the conversation by default. Do not call plan_exit; let the user switch back to the Experiment agent manually.
+Return the plan here; let the user switch modes.
 </system-reminder>`
   }
 
-  async function insertReminders(input: { messages: MessageV2.WithParts[]; agent: Agent.Info; session: Session.Info }) {
+  export async function insertReminders(input: {
+    messages: MessageV2.WithParts[]
+    agent: Agent.Info
+    session: Session.Info
+  }) {
     const userMessage = input.messages.findLast((msg) => msg.info.role === "user")
     if (!userMessage) return input.messages
     const experiment = ExperimentWorkspace.resolve(input.session.id)
 
-    // Original logic when experimental plan mode is disabled
     if (!Flag.OPENCODE_EXPERIMENTAL_PLAN_MODE) {
-      const wasPlan = input.messages.some((msg) => msg.info.role === "assistant" && msg.info.agent === "plan")
-      if (input.agent.name === "plan") {
-        userMessage.parts.push({
+      const text =
+        input.agent.name === "plan"
+          ? experiment
+            ? experimentPlanReminder(experiment.exp_plan_path)
+            : PROMPT_PLAN
+          : input.agent.name === "build"
+            ? BUILD_SWITCH
+            : experiment && input.agent.name === "experiment"
+              ? EXPERIMENT_SWITCH
+              : undefined
+      if (!text) return input.messages
+      // Keep sent reminders in history; reuse them across tool steps and resumed turns.
+      if (
+        userMessage.parts.some(
+          (part) => part.type === "text" && part.synthetic && part.metadata?.modeReminder === input.agent.name,
+        )
+      ) {
+        return input.messages
+      }
+      userMessage.parts.push(
+        await Session.updatePart({
           id: Identifier.ascending("part"),
           messageID: userMessage.info.id,
           sessionID: userMessage.info.sessionID,
           type: "text",
-          text: experiment ? experimentPlanReminder(experiment.exp_plan_path) : PROMPT_PLAN,
+          text,
           synthetic: true,
-        })
-      }
-      if (wasPlan && input.agent.name === "build") {
-        userMessage.parts.push({
-          id: Identifier.ascending("part"),
-          messageID: userMessage.info.id,
-          sessionID: userMessage.info.sessionID,
-          type: "text",
-          text: BUILD_SWITCH,
-          synthetic: true,
-        })
-      }
-      if (experiment && wasPlan && input.agent.name === "experiment") {
-        userMessage.parts.push({
-          id: Identifier.ascending("part"),
-          messageID: userMessage.info.id,
-          sessionID: userMessage.info.sessionID,
-          type: "text",
-          text: EXPERIMENT_SWITCH,
-          synthetic: true,
-        })
-      }
+          metadata: { modeReminder: input.agent.name },
+        }),
+      )
       return input.messages
     }
 

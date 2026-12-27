@@ -21,7 +21,7 @@ Design the smallest experiment that can provide meaningful evidence for or again
 - environment requirements and reusable project runtime entries
 - runtime inputs and how the launch command supplies them through existing interfaces
 - commands, metrics, logs, and output artifacts
-- smoke-test scope and diagnosis-driven retry flow
+- smoke-test scope when appropriate and diagnosis-driven retry flow
 
 W&B is used only when the experiment specifically requires it. Always preserve readable console logs and durable output artifacts so the primary experiment agent can diagnose and analyze the run.
 

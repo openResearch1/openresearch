@@ -1152,6 +1152,56 @@ describe("tool.experiment-remote-task lifecycle", () => {
     })
   })
 
+  test("terminal inspection consumes only the inspecting session's callback", async () => {
+    await using tmp = await tmpdir({ git: true })
+    await Instance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        await seed(tmp.path)
+        const { Session } = await import("../../src/session")
+        const { Collab, CollabAutoWake, CollabMessage } = await import("../../src/collab")
+        const { ExperimentRemoteTaskGetTool, ExperimentRemoteTaskStartTool } = await import(
+          "../../src/tool/experiment-remote-task"
+        )
+        CollabAutoWake.setEnabled(false)
+        try {
+          const first = { ...ctx, sessionID: (await Session.create({})).id }
+          const second = { ...ctx, sessionID: (await Session.create({})).id }
+          const start = await ExperimentRemoteTaskStartTool.init()
+          const task = await start.execute(
+            {
+              expId: "exp-1",
+              kind: "experiment_run",
+              title: "Train",
+              remoteRoot: "/mnt/train",
+              command: "python train.py",
+            },
+            first,
+          )
+          const params = { expId: "exp-1", taskId: task.metadata.taskId }
+          const get = await ExperimentRemoteTaskGetTool.init()
+          await get.execute({ ...params, listenForTerminal: true }, first)
+          await get.execute({ ...params, listenForTerminal: true }, second)
+          inspectRemoteTaskMock.mockImplementation(async () => ({
+            ok: true,
+            output: "__SCREEN__\nstopped\n__TARGET__\npresent\n__EXIT__\n0\n__TAIL__\nSTART",
+            code: 0,
+          }))
+          const messages = (session: string) =>
+            CollabMessage.list(Collab.getBySession(session)!.id, { kind: "session_remote_task_terminal" })
+          expect((await get.execute(params, first)).metadata.status).toBe("finished")
+          expect(messages(first.sessionID)).toMatchObject([{ status: "consumed" }])
+          expect(messages(second.sessionID)).toMatchObject([{ status: "pending" }])
+
+          await get.execute(params, second)
+          expect(messages(second.sessionID)).toMatchObject([{ status: "consumed" }])
+        } finally {
+          CollabAutoWake.setEnabled(true)
+        }
+      },
+    })
+  })
+
   test("registers human session listeners in direct mode", async () => {
     await using tmp = await tmpdir({ git: true })
     await Instance.provide({
