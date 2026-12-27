@@ -14,6 +14,7 @@ import { ServerHealthIndicator, ServerRow } from "@/components/server/server-row
 import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { normalizeServerUrl, ServerConnection, useServer } from "@/context/server"
+import { useSessionTabs } from "@/context/session-tabs"
 import { checkServerHealth, type ServerHealth } from "@/utils/server-health"
 
 interface ServerFormProps {
@@ -168,6 +169,7 @@ export function DialogSelectServer() {
   const navigate = useNavigate()
   const dialog = useDialog()
   const server = useServer()
+  const tabs = useSessionTabs()
   const platform = usePlatform()
   const language = useLanguage()
   const fetcher = platform.fetch ?? globalThis.fetch
@@ -280,12 +282,15 @@ export function DialogSelectServer() {
   async function select(conn: ServerConnection.Any, persist?: boolean) {
     if (!persist && store.status[ServerConnection.key(conn)]?.healthy === false) return
     dialog.close()
-    if (persist && conn.type === "http") {
-      server.add(conn)
-      navigate("/")
-      return
+    const apply = () => {
+      if (persist && conn.type === "http") {
+        server.add(conn)
+        return
+      }
+      server.setActive(ServerConnection.key(conn))
     }
-    server.setActive(ServerConnection.key(conn))
+    if (tabs) return tabs.home(apply)
+    apply()
     navigate("/")
   }
 
@@ -410,13 +415,19 @@ export function DialogSelectServer() {
       setStore("editServer", { error: language.t("dialog.server.add.error") })
       return
     }
-    if (normalized === original.http.url) {
-      server.add(conn)
-    } else {
-      replaceServer(original, conn)
+    const apply = () => {
+      if (normalized === original.http.url) {
+        server.add(conn)
+      } else {
+        replaceServer(original, conn)
+      }
+      resetEdit()
     }
-
-    resetEdit()
+    if (tabs) {
+      dialog.close()
+      return tabs.home(apply)
+    }
+    apply()
   }
 
   const mode = createMemo<"list" | "add" | "edit">(() => {
@@ -493,10 +504,17 @@ export function DialogSelectServer() {
   })
 
   async function handleRemove(url: ServerConnection.Key) {
-    server.remove(url)
-    if ((await platform.getDefaultServerUrl?.()) === url) {
-      platform.setDefaultServerUrl?.(null)
+    const remove = async () => {
+      server.remove(url)
+      if ((await platform.getDefaultServerUrl?.()) === url) {
+        platform.setDefaultServerUrl?.(null)
+      }
     }
+    if (tabs && server.key === url) {
+      dialog.close()
+      return tabs.home(remove)
+    }
+    await remove()
   }
 
   return (

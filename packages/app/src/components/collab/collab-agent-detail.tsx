@@ -1,5 +1,9 @@
 import { createResource, Show, createEffect, onCleanup } from "solid-js"
+import { useData } from "@opencode-ai/ui/context"
+import { agentType } from "@opencode-ai/ui/theme/agent"
 import { useGlobalSDK } from "@/context/global-sdk"
+import { RunControls } from "./run-controls"
+import { tone } from "./labels"
 
 type Props = {
   directory: string
@@ -8,6 +12,7 @@ type Props = {
 
 export function CollabAgentDetail(props: Props) {
   const sdk = useGlobalSDK()
+  const data = useData()
   const [info, { refetch }] = createResource(
     () => props.agentId,
     async (agentId) => {
@@ -44,7 +49,7 @@ export function CollabAgentDetail(props: Props) {
       <Show when={info()} fallback={<div>Loading…</div>}>
         {(i) => (
           <div>
-            <div style={{ "font-weight": 600, "margin-bottom": "4px" }}>{i().name}</div>
+            <div style={{ "font-weight": 600, "margin-bottom": "4px", color: data.agentColor(agentType(i())) }}>{i().name}</div>
             <div>
               agent_id: <code>{i().id}</code>
             </div>
@@ -53,10 +58,11 @@ export function CollabAgentDetail(props: Props) {
             </div>
             <div>subagent_type: {i().subagent_type}</div>
             <div>
-              status: <strong>{i().status}</strong> (phase {i().phase})
+              status: <strong style={{ color: tone(i().status) }}>{i().status}</strong> (phase {i().phase})
             </div>
             <div>active_children: {i().active_children}</div>
             <div>spawned_total: {i().spawned_total}</div>
+            <RunControls directory={props.directory} agentId={props.agentId} />
             <div>created: {new Date(i().time_created).toLocaleString()}</div>
             <Show when={i().time_started}>
               <div>started: {new Date(i().time_started!).toLocaleString()}</div>
@@ -73,7 +79,7 @@ export function CollabAgentDetail(props: Props) {
               </div>
             </Show>
             <Show when={i().error}>
-              <div style={{ "margin-top": "8px", color: "#da3633" }}>
+              <div style={{ "margin-top": "8px", color: "var(--syntax-critical)" }}>
                 <strong>Error</strong>
                 <div>
                   {i().error!.code}: {i().error!.message}

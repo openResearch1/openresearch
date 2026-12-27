@@ -34,8 +34,11 @@ import { decode64 } from "@/utils/base64"
 import { SDKProvider } from "@/context/sdk"
 import { SyncProvider } from "@/context/sync"
 import { SessionIDProvider } from "@/context/session-id"
+import { SessionTabsProvider } from "@/context/session-tabs"
+import { SessionDeck, SessionTabInfo } from "@/components/session-deck"
 
 const Home = lazy(() => import("@/pages/home"))
+const ProjectSessions = lazy(() => import("@/pages/project-sessions"))
 const Session = lazy(() => import("@/pages/session"))
 const Loading = () => {
   const language = useLanguage()
@@ -47,19 +50,36 @@ const Loading = () => {
   )
 }
 
-const HomeRoute = () => (
+const HomeRoute = () => {
+  const platform = usePlatform()
+  return (
+    <Suspense fallback={<Loading />}>
+      <Show when={platform.platform === "web"} fallback={<Home />}>
+        <ProjectSessions />
+      </Show>
+    </Suspense>
+  )
+}
+
+const ProjectSessionsRoute = () => (
   <Suspense fallback={<Loading />}>
-    <Home />
+    <ProjectSessions />
   </Suspense>
 )
 
 const SessionRoute = () => (
   <SessionProviders>
+    <SessionTabInfo />
     <Suspense fallback={<Loading />}>
       <Session />
     </Suspense>
   </SessionProviders>
 )
+
+const DirectoryRoute = (props: ParentProps) =>
+  usePlatform().platform === "web" ? props.children : <DirectoryLayout>{props.children}</DirectoryLayout>
+
+const SessionOutlet = () => (usePlatform().platform === "web" ? null : <SessionRoute />)
 
 const RemoteSessionRoute = () => {
   const params = useParams()
@@ -89,7 +109,7 @@ const RemoteSessionRoute = () => {
   )
 }
 
-const SessionIndexRoute = () => <Navigate href="session" />
+const SessionIndexRoute = () => <Navigate href={usePlatform().platform === "web" ? "sessions" : "session"} />
 
 function UiI18nBridge(props: ParentProps) {
   const language = useLanguage()
@@ -119,9 +139,7 @@ function AppContextProviders(props: ParentProps) {
           <NotificationProvider>
             <ModelsProvider>
               <CommandProvider>
-                <HighlightsProvider>
-                  {props.children}
-                </HighlightsProvider>
+                <HighlightsProvider>{props.children}</HighlightsProvider>
               </CommandProvider>
             </ModelsProvider>
           </NotificationProvider>
@@ -134,7 +152,11 @@ function AppContextProviders(props: ParentProps) {
 function AppShellProviders(props: ParentProps) {
   return (
     <AppContextProviders>
-      <Layout>{props.children}</Layout>
+      <SessionTabsProvider>
+        <Layout>
+          <SessionDeck component={SessionRoute}>{props.children}</SessionDeck>
+        </Layout>
+      </SessionTabsProvider>
     </AppContextProviders>
   )
 }
@@ -155,22 +177,23 @@ function RouterRoot(props: ParentProps<{ appChildren?: JSX.Element }>) {
   const location = useLocation()
   const remote = createMemo(() => location.pathname.startsWith("/remote/session/"))
 
-  if (remote()) {
-    return (
+  return (
+    <Show
+      when={remote()}
+      fallback={
+        <AppShellProviders>
+          {props.appChildren}
+          {props.children}
+        </AppShellProviders>
+      }
+    >
       <AppContextProviders>
         <div class="relative h-screen w-screen min-h-0 overflow-hidden bg-background-base">
           {props.appChildren}
           {props.children}
         </div>
       </AppContextProviders>
-    )
-  }
-
-  return (
-    <AppShellProviders>
-      {props.appChildren}
-      {props.children}
-    </AppShellProviders>
+    </Show>
   )
 }
 
@@ -222,9 +245,10 @@ export function AppInterface(props: {
               >
                 <Route path="/" component={HomeRoute} />
                 <Route path="/remote/session/:dir/:id" component={RemoteSessionRoute} />
-                <Route path="/:dir" component={DirectoryLayout}>
+                <Route path="/:dir" component={DirectoryRoute}>
                   <Route path="/" component={SessionIndexRoute} />
-                  <Route path="/session/:id?" component={SessionRoute} />
+                  <Route path="/sessions" component={ProjectSessionsRoute} />
+                  <Route path="/session/:id?" component={SessionOutlet} />
                 </Route>
               </Dynamic>
             </CollabPeersProvider>

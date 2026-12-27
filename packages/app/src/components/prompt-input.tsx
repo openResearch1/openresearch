@@ -32,6 +32,7 @@ import {
 import { useLayout } from "@/context/layout"
 import { useSDK } from "@/context/sdk"
 import { useSessionID } from "@/context/session-id"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { useSync } from "@/context/sync"
 import { useComments } from "@/context/comments"
 import { Button } from "@opencode-ai/ui/button"
@@ -210,6 +211,8 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const layout = useLayout()
   const comments = useComments()
   const params = useSessionID()
+  const active = useSessionActive()
+  const scope = useSessionScope()
   const dialog = useDialog()
   const providers = useProviders()
   const command = useCommand()
@@ -223,8 +226,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const mirror = { input: false }
   const inset = 44
+  const editable = () => active() && editorRef?.isConnected
 
   const scrollCursorIntoView = () => {
+    if (!editable()) return
     const container = scrollRef
     const selection = window.getSelection()
     if (!container || !selection || selection.rangeCount === 0) return
@@ -261,7 +266,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     requestAnimationFrame(scrollCursorIntoView)
   }
 
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => {
+    const id = params.id ?? scope()
+    return `${params.dir}${id ? "/" + id : ""}`
+  })
   const tabs = createMemo(() => layout.tabs(sessionKey))
   const view = createMemo(() => layout.view(sessionKey))
 
@@ -275,17 +283,21 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const openComment = (item: { path: string; commentID?: string; commentOrigin?: "review" | "file" }) => {
+    if (!active()) return
     if (!item.commentID) return
 
+    const draft = comments.capture()
     const focus = { file: item.path, id: item.commentID }
     comments.setActive(focus)
 
     const queueCommentFocus = (attempts = 6) => {
       const schedule = (left: number) => {
         requestAnimationFrame(() => {
+          if (!editable() || comments.capture() !== draft) return
           comments.setFocus({ ...focus })
           if (left <= 0) return
           requestAnimationFrame(() => {
+            if (!editable() || comments.capture() !== draft) return
             const current = comments.focus()
             if (!current) return
             if (current.file !== focus.file || current.id !== focus.id) return
@@ -339,6 +351,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       },
   )
   const working = createMemo(() => status()?.type !== "idle")
+  const steering = createMemo(() => {
+    const current = status()
+    if (current.type !== "idle") return current.steering
+  })
   const imageAttachments = createMemo(() =>
     prompt.current().filter((part): part is ImageAttachmentPart => part.type === "image"),
   )
@@ -418,6 +434,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     return available.find((agent) => agent.name === fallback) ?? available[0]
   })
   const selectAgent = (name: string | undefined) => {
+    if (!active()) return
     if (!name || !agents().some((agent) => agent.name === name)) return
     local.agent.set(name)
   }
@@ -475,15 +492,16 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const suggest = createMemo(() => !hasUserPrompt())
 
-  const placeholder = createMemo(() =>
-    promptPlaceholder({
+  const placeholder = createMemo(() => {
+    if (steering() && store.mode === "normal" && !commentCount()) return language.t("session.collab.instruction")
+    return promptPlaceholder({
       mode: store.mode,
       commentCount: commentCount(),
       example: suggest() ? language.t(EXAMPLES[store.placeholder]) : "",
       suggest: suggest(),
       t: (key, params) => language.t(key as Parameters<typeof language.t>[0], params as never),
-    }),
-  )
+    })
+  })
 
   const historyComments = () => {
     const byID = new Map(comments.all().map((item) => [`${item.file}\n${item.id}`, item] as const))
@@ -547,9 +565,10 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     applyHistoryComments(entry.comments)
     prompt.set(p, length)
     requestAnimationFrame(() => {
+      setStore("applyingHistory", false)
+      if (!editable()) return
       editorRef.focus()
       setCursorPosition(editorRef, length)
-      setStore("applyingHistory", false)
       queueScroll()
     })
   }
@@ -574,80 +593,88 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   const isFocused = createFocusSignal(() => editorRef)
   const escBlur = () => platform.platform === "desktop" && platform.os === "macos"
 
-  const pick = () => fileInputRef?.click()
+  const pick = () => {
+    if (active()) fileInputRef?.click()
+  }
 
   const setMode = (mode: Mode) => {
+    if (!active()) return
     if (props.agent && mode !== "normal") return
     setStore("mode", mode)
     setStore("popover", null)
     if (mode === "ssh") loadServers()
-    requestAnimationFrame(() => editorRef?.focus())
+    requestAnimationFrame(() => {
+      if (editable()) editorRef.focus()
+    })
   }
 
   const shellModeKey = "mod+shift+x"
   const sshModeKey = "mod+shift+s"
   const normalModeKey = "mod+shift+e"
 
-  command.register("prompt-input", () => [
-    {
-      id: "file.attach",
-      title: language.t("prompt.action.attachFile"),
-      category: language.t("command.category.file"),
-      keybind: "mod+u",
-      disabled: store.mode !== "normal",
-      onSelect: pick,
-    },
-    {
-      id: "prompt.mode.shell",
-      title: language.t("command.prompt.mode.shell"),
-      category: language.t("command.category.session"),
-      keybind: shellModeKey,
-      disabled: !!props.agent || store.mode === "shell",
-      onSelect: () => setMode("shell"),
-    },
-    {
-      id: "prompt.mode.ssh",
-      title: language.t("command.prompt.mode.ssh"),
-      category: language.t("command.category.session"),
-      keybind: sshModeKey,
-      disabled: !!props.agent || store.mode === "ssh",
-      onSelect: () => setMode("ssh"),
-    },
-    {
-      id: "prompt.mode.remoteTask",
-      title: language.t("command.prompt.mode.remoteTask"),
-      category: language.t("command.category.session"),
-      disabled: !!props.agent || store.mode === "remote-task" || !remoteTaskAvailable(),
-      onSelect: () => setMode("remote-task"),
-    },
-    {
-      id: "prompt.mode.normal",
-      title: language.t("command.prompt.mode.normal"),
-      category: language.t("command.category.session"),
-      keybind: normalModeKey,
-      disabled: store.mode === "normal",
-      onSelect: () => setMode("normal"),
-    },
-    {
-      id: "agent.cycle",
-      title: language.t("command.agent.cycle"),
-      description: language.t("command.agent.cycle.description"),
-      category: language.t("command.category.agent"),
-      keybind: "mod+.",
-      slash: "agent",
-      disabled: !!props.agent || agents().length < 2,
-      onSelect: () => moveAgent(1),
-    },
-    {
-      id: "agent.cycle.reverse",
-      title: language.t("command.agent.cycle.reverse"),
-      description: language.t("command.agent.cycle.reverse.description"),
-      category: language.t("command.category.agent"),
-      keybind: "shift+mod+.",
-      disabled: !!props.agent || agents().length < 2,
-      onSelect: () => moveAgent(-1),
-    },
-  ])
+  command.register(() => {
+    if (!active()) return []
+    return [
+      {
+        id: "file.attach",
+        title: language.t("prompt.action.attachFile"),
+        category: language.t("command.category.file"),
+        keybind: "mod+u",
+        disabled: store.mode !== "normal",
+        onSelect: pick,
+      },
+      {
+        id: "prompt.mode.shell",
+        title: language.t("command.prompt.mode.shell"),
+        category: language.t("command.category.session"),
+        keybind: shellModeKey,
+        disabled: !!props.agent || store.mode === "shell",
+        onSelect: () => setMode("shell"),
+      },
+      {
+        id: "prompt.mode.ssh",
+        title: language.t("command.prompt.mode.ssh"),
+        category: language.t("command.category.session"),
+        keybind: sshModeKey,
+        disabled: !!props.agent || store.mode === "ssh",
+        onSelect: () => setMode("ssh"),
+      },
+      {
+        id: "prompt.mode.remoteTask",
+        title: language.t("command.prompt.mode.remoteTask"),
+        category: language.t("command.category.session"),
+        disabled: !!props.agent || store.mode === "remote-task" || !remoteTaskAvailable(),
+        onSelect: () => setMode("remote-task"),
+      },
+      {
+        id: "prompt.mode.normal",
+        title: language.t("command.prompt.mode.normal"),
+        category: language.t("command.category.session"),
+        keybind: normalModeKey,
+        disabled: store.mode === "normal",
+        onSelect: () => setMode("normal"),
+      },
+      {
+        id: "agent.cycle",
+        title: language.t("command.agent.cycle"),
+        description: language.t("command.agent.cycle.description"),
+        category: language.t("command.category.agent"),
+        keybind: "mod+.",
+        slash: "agent",
+        disabled: !!props.agent || agents().length < 2,
+        onSelect: () => moveAgent(1),
+      },
+      {
+        id: "agent.cycle.reverse",
+        title: language.t("command.agent.cycle.reverse"),
+        description: language.t("command.agent.cycle.reverse.description"),
+        category: language.t("command.category.agent"),
+        keybind: "shift+mod+.",
+        disabled: !!props.agent || agents().length < 2,
+        onSelect: () => moveAgent(-1),
+      },
+    ]
+  })
 
   const closePopover = () => setStore("popover", null)
 
@@ -668,6 +695,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
   const focusEditorEnd = () => {
     requestAnimationFrame(() => {
+      if (!editable()) return
       editorRef.focus()
       const range = document.createRange()
       const selection = window.getSelection()
@@ -679,6 +707,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const currentCursor = () => {
+    if (!editable()) return null
     const selection = window.getSelection()
     if (!selection || selection.rangeCount === 0 || !editorRef.contains(selection.anchorNode)) return null
     return getCursorPosition(editorRef)
@@ -771,6 +800,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const handleAtSelect = (option: AtOption | undefined) => {
+    if (!active()) return
     if (!option) return
     if (option.type === "action") {
       closePopover()
@@ -869,6 +899,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   })
 
   const handleSlashSelect = (cmd: SlashCommand | undefined) => {
+    if (!active()) return
     if (!cmd) return
     closePopover()
 
@@ -970,6 +1001,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     if (!activeId || !slashPopoverRef) return
 
     requestAnimationFrame(() => {
+      if (!editable()) return
       const element = slashPopoverRef.querySelector(`[data-slash-id="${activeId}"]`)
       element?.scrollIntoView({ block: "nearest", behavior: "smooth" })
     })
@@ -1138,6 +1170,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const handleInput = () => {
+    if (!editable()) return
     const rawParts = parseFromDOM()
     const images = imageAttachments()
     const cursorPosition = getCursorPosition(editorRef)
@@ -1186,6 +1219,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
   }
 
   const addPart = (part: ContentPart) => {
+    if (!editable()) return false
     if (part.type === "image") return false
 
     const selection = window.getSelection()
@@ -1199,7 +1233,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
     if (selection.rangeCount === 0) return false
     const range = selection.getRangeAt(0)
-    if (!editorRef.contains(range.startContainer)) return false
+    if (!editorRef.contains(range.startContainer) || !editorRef.contains(range.endContainer)) return false
 
     if (part.type === "file" || part.type === "agent" || part.type === "atom" || part.type === "terminal") {
       const cursorPosition = getCursorPosition(editorRef)
@@ -1296,6 +1330,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     isDialogActive: () => !!dialog.active,
     setDraggingType: (type) => setStore("draggingType", type),
     focusEditor: () => {
+      if (!editable()) return
       editorRef.focus()
       setCursorPosition(editorRef, promptLength(prompt.current()))
     },
@@ -1320,6 +1355,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     remoteTaskAvailable,
     agent: () => props.agent ?? selectedAgent()?.name,
     working,
+    run: () => steering()?.runID,
     editor: () => editorRef,
     queueScroll,
     promptLength,
@@ -1334,7 +1370,12 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
     onSubmit: props.onSubmit,
   })
 
+  const appending = () => steering() && store.mode === "normal" && (prompt.dirty() || commentCount() > 0)
+  const stopping = () => working() && !appending()
+  const action = () => language.t(appending() ? "prompt.action.append" : "prompt.action.send")
+
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (!editable()) return
     if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "u") {
       event.preventDefault()
       if (store.mode !== "normal") return
@@ -1347,7 +1388,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
       if (selection && selection.isCollapsed) {
         const node = selection.anchorNode
         const offset = selection.anchorOffset
-        if (node && node.nodeType === Node.TEXT_NODE) {
+        if (node && editorRef.contains(node) && node.nodeType === Node.TEXT_NODE) {
           const text = node.textContent ?? ""
           if (/^\u200B+$/.test(text) && offset > 0) {
             const range = document.createRange()
@@ -1478,7 +1519,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
 
     // Note: Shift+Enter is handled earlier, before IME check
     if (event.key === "Enter" && !event.shiftKey) {
-      handleSubmit(event)
+      handleSubmit(event, ctrl && steering() ? "urgent" : "normal")
     }
   }
 
@@ -1505,7 +1546,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         t={(key) => language.t(key as Parameters<typeof language.t>[0])}
       />
       <DockShellForm
-        onSubmit={handleSubmit}
+        onSubmit={(event) => handleSubmit(event)}
         classList={{
           "group/prompt-input": true,
           "focus-within:shadow-xs-border": true,
@@ -1542,11 +1583,12 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
         <div
           class="relative"
           onMouseDown={(e) => {
+            if (!editable()) return
             const target = e.target
             if (!(target instanceof HTMLElement)) return
             if (
               target.closest(
-                '[data-action="prompt-attach"], [data-action="prompt-submit"], [data-action="prompt-permissions"], [data-action="prompt-ssh-server"]',
+                '[data-action="prompt-attach"], [data-action="prompt-submit"], [data-action="prompt-stop"], [data-action="prompt-urgent"], [data-action="prompt-permissions"], [data-action="prompt-ssh-server"]',
               )
             ) {
               return
@@ -1649,12 +1691,36 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                 </Button>
               </TooltipKeybind>
 
+              <Show when={appending()}>
+                <TooltipKeybind placement="top" title={language.t("prompt.action.stop")} keybind={language.t("common.key.esc")}>
+                  <IconButton
+                    data-action="prompt-stop"
+                    type="button"
+                    icon="stop"
+                    variant="ghost"
+                    class="size-8"
+                    aria-label={language.t("prompt.action.stop")}
+                    onClick={() => void abort()}
+                  />
+                </TooltipKeybind>
+                <TooltipKeybind placement="top" title={language.t("prompt.action.urgent")} keybind="Ctrl+Enter">
+                  <IconButton
+                    data-action="prompt-urgent"
+                    type="button"
+                    icon="chevron-double-right"
+                    variant="ghost"
+                    class="size-8"
+                    aria-label={language.t("prompt.action.urgent")}
+                    onClick={(event) => void handleSubmit(event, "urgent")}
+                  />
+                </TooltipKeybind>
+              </Show>
               <Tooltip
                 placement="top"
                 inactive={!prompt.dirty() && !working()}
                 value={
                   <Switch>
-                    <Match when={working()}>
+                    <Match when={stopping()}>
                       <div class="flex items-center gap-2">
                         <span>{language.t("prompt.action.stop")}</span>
                         <span class="text-icon-base text-12-medium text-[10px]!">{language.t("common.key.esc")}</span>
@@ -1662,7 +1728,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                     </Match>
                     <Match when={true}>
                       <div class="flex items-center gap-2">
-                        <span>{language.t("prompt.action.send")}</span>
+                        <span>{action()}</span>
                         <Icon name="enter" size="small" class="text-icon-base" />
                       </div>
                     </Match>
@@ -1671,10 +1737,13 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
               >
                 <IconButton
                   data-action="prompt-submit"
-                  type="submit"
+                  type={stopping() && steering() ? "button" : "submit"}
+                  onClick={() => {
+                    if (stopping() && steering()) void abort()
+                  }}
                   disabled={store.mode !== "normal" || (!prompt.dirty() && !working() && commentCount() === 0)}
                   tabIndex={store.mode === "normal" ? undefined : -1}
-                  icon={working() ? "stop" : "arrow-up"}
+                  icon={stopping() ? "stop" : "arrow-up"}
                   variant="primary"
                   class={props.compact ? "size-[34px]" : "size-8"}
                   style={{
@@ -1682,7 +1751,7 @@ export const PromptInput: Component<PromptInputProps> = (props) => {
                     transform: `scale(${0.95 + buttonsSpring() * 0.05})`,
                     filter: `blur(${(1 - buttonsSpring()) * 2}px)`,
                   }}
-                  aria-label={working() ? language.t("prompt.action.stop") : language.t("prompt.action.send")}
+                  aria-label={stopping() ? language.t("prompt.action.stop") : action()}
                 />
               </Tooltip>
             </div>

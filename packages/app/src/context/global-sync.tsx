@@ -31,6 +31,7 @@ import { bootstrapDirectory, bootstrapGlobal } from "./global-sync/bootstrap"
 import { createChildStoreManager } from "./global-sync/child-store"
 import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches } from "./global-sync/event-reducer"
 import { createRefreshQueue } from "./global-sync/queue"
+import { createSessionCache, createSessionPins, preserveSessions } from "./global-sync/session-cache"
 import { routeSessionEvent, sessionEventID } from "./global-sync/session-event-routing"
 import { estimateRootSessionTotal, loadRootSessionsWithFallback } from "./global-sync/session-load"
 import { trimSessions } from "./global-sync/session-trim"
@@ -65,9 +66,11 @@ function createGlobalSync() {
 
   const sdkCache = new Map<string, OpencodeClient>()
   const booting = new Map<string, Promise<void>>()
-  const sessionLoads = new Map<string, Promise<void>>()
+  const sessionLoads = new Map<string, Promise<boolean>>()
   const sessionMeta = new Map<string, { limit: number }>()
   const eventDirectories = new Map<string, string>()
+  const cache = createSessionCache()
+  onCleanup(cache.dispose)
 
   const [projectCache, setProjectCache, projectInit] = persisted(
     Persist.global("globalSync.project", ["globalSync.project.v1"]),
@@ -188,6 +191,7 @@ function createGlobalSync() {
       void bootstrapInstance(directory)
     },
     onDispose: (directory) => {
+      cache.clear(directory)
       queue.clear(directory)
       sessionMeta.delete(directory)
       sdkCache.delete(directory)
@@ -196,6 +200,8 @@ function createGlobalSync() {
       }
     },
   })
+
+  const session = createSessionPins(children)
 
   const sdkFor = (directory: string) => {
     const cached = sdkCache.get(directory)
@@ -216,46 +222,59 @@ function createGlobalSync() {
     const [store, setStore] = children.child(directory, { bootstrap: false })
     const meta = sessionMeta.get(directory)
     if (meta && meta.limit >= store.limit) {
-      const next = trimSessions(store.session, {
-        limit: store.limit,
-        permission: store.permission,
-      })
+      const preserve = session.preserve(directory)
+      const next = preserveSessions(
+        trimSessions(store.session, { limit: store.limit, permission: store.permission }),
+        store.session,
+        preserve,
+      )
       if (next.length !== store.session.length) {
         setStore("session", reconcile(next, { key: "id" }))
-        cleanupDroppedSessionCaches(store, setStore, next, setSessionTodo, setSessionWorkflow)
+        cache.clear(
+          directory,
+          cleanupDroppedSessionCaches(store, setStore, next, setSessionTodo, setSessionWorkflow, preserve),
+        )
       }
       children.unpin(directory)
-      return
+      return true
     }
 
     const limit = Math.max(store.limit + SESSION_RECENT_LIMIT, SESSION_RECENT_LIMIT)
     const promise = loadRootSessionsWithFallback({
       directory,
       limit,
-      list: (query) => globalSDK.client.session.list(query),
+      list: (query) => globalSDK.client.session.list(query, { throwOnError: true }),
     })
       .then((x) => {
         const nonArchived = (x.data ?? [])
           .filter((s) => !!s?.id)
           .filter((s) => !s.time?.archived)
           .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        const limit = store.limit
+        const limit = Math.min(store.limit, x.limit - SESSION_RECENT_LIMIT)
         const childSessions = store.session.filter((s) => !!s.parentID)
-        const sessions = trimSessions([...nonArchived, ...childSessions], {
-          limit,
-          permission: store.permission,
-        })
+        const preserve = session.preserve(directory)
+        const sessions = preserveSessions(
+          trimSessions([...nonArchived, ...childSessions], { limit, permission: store.permission }),
+          [...nonArchived, ...store.session],
+          preserve,
+        )
         setStore(
           "sessionTotal",
           estimateRootSessionTotal({
-            count: nonArchived.length,
+            count: Math.max(nonArchived.length, sessions.filter((session) => !session.parentID).length),
+            rawCount: x.data?.length ?? 0,
             limit: x.limit,
             limited: x.limited,
           }),
         )
+        setStore("sessionMore", x.limited && (x.data?.length ?? 0) >= x.limit)
         setStore("session", reconcile(sessions, { key: "id" }))
-        cleanupDroppedSessionCaches(store, setStore, sessions, setSessionTodo)
+        cache.clear(
+          directory,
+          cleanupDroppedSessionCaches(store, setStore, sessions, setSessionTodo, setSessionWorkflow, preserve),
+        )
         sessionMeta.set(directory, { limit })
+        return true
       })
       .catch((err) => {
         console.error("Failed to load sessions", err)
@@ -265,6 +284,7 @@ function createGlobalSync() {
           title: language.t("toast.session.listFailed.title", { project }),
           description: formatServerError(err, language.t),
         })
+        return false
       })
 
     sessionLoads.set(directory, promise)
@@ -292,7 +312,7 @@ function createGlobalSync() {
         store: child[0],
         setStore: child[1],
         vcsCache: cache,
-        loadSessions,
+        loadSessions: (directory) => loadSessions(directory).then(() => undefined),
         translate: language.t,
       })
     })()
@@ -348,6 +368,8 @@ function createGlobalSync() {
       push: queue.push,
       setSessionTodo,
       setSessionWorkflow,
+      preserve: session.preserve(routed.directory),
+      cache,
       vcsCache: children.vcsCache.get(routed.directory),
       loadLsp: () => {
         sdkFor(routed.directory)
@@ -442,9 +464,11 @@ function createGlobalSync() {
       return globalStore.error
     },
     child: children.child,
+    peek: children.peek,
     bootstrap,
     updateConfig,
     project: projectApi,
+    session: { ...session, cache },
     todo: {
       set: setSessionTodo,
     },

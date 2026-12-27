@@ -1,4 +1,4 @@
-import { batch, createMemo, createRoot, onCleanup } from "solid-js"
+import { batch, createMemo, createRoot, getOwner, onCleanup, runWithOwner } from "solid-js"
 import { createStore, reconcile, type SetStoreFunction, type Store } from "solid-js/store"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { useParams } from "@solidjs/router"
@@ -6,6 +6,7 @@ import { Persist, persisted } from "@/utils/persist"
 import { createScopedCache } from "@/utils/scoped-cache"
 import { uuid } from "@/utils/uuid"
 import type { SelectedLineRange } from "@/context/file"
+import { useSessionScope } from "@/context/session-view"
 
 export type LineComment = {
   id: string
@@ -19,6 +20,9 @@ type CommentFocus = { file: string; id: string }
 
 const WORKSPACE_KEY = "__workspace__"
 const MAX_COMMENT_SESSIONS = 20
+const providers = new Set<
+  (dir: string, id: string | undefined) => ReturnType<typeof createCommentSession> | undefined
+>()
 
 function sessionKey(dir: string, id: string | undefined) {
   return `${dir}\n${id ?? WORKSPACE_KEY}`
@@ -199,7 +203,9 @@ export const { use: useComments, provider: CommentsProvider } = createSimpleCont
   name: "Comments",
   gate: false,
   init: () => {
+    const owner = getOwner()
     const params = useParams()
+    const scope = useSessionScope()
     const cache = createScopedCache(
       (key) => {
         const decoded = decodeSessionKey(key)
@@ -221,9 +227,21 @@ export const { use: useComments, provider: CommentsProvider } = createSimpleCont
       return cache.get(key).value
     }
 
-    const session = createMemo(() => load(params.dir!, params.id))
+    const session = createMemo(() => load(params.dir!, scope()))
+    const current = (dir: string, id: string | undefined) =>
+      params.dir === dir && scope() === id ? session() : undefined
+    providers.add(current)
+    onCleanup(() => providers.delete(current))
 
     return {
+      capture(id?: string, dir?: string) {
+        if (id === undefined && dir === undefined) return session()
+        for (const find of providers) {
+          const value = find(dir ?? params.dir!, id ?? scope())
+          if (value) return value
+        }
+        return runWithOwner(owner, () => load(dir ?? params.dir!, id ?? scope()))!
+      },
       ready: () => session().ready(),
       list: (file: string) => session().list(file),
       all: () => session().all(),

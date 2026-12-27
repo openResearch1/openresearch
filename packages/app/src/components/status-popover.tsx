@@ -23,6 +23,8 @@ import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { useSDK } from "@/context/sdk"
 import { normalizeServerUrl, ServerConnection, useServer } from "@/context/server"
+import { useSessionTabs } from "@/context/session-tabs"
+import { useSessionActive } from "@/context/session-view"
 import { useSync } from "@/context/sync"
 import { decode64 } from "@/utils/base64"
 import { checkServerHealth, type ServerHealth } from "@/utils/server-health"
@@ -90,9 +92,11 @@ const listServersByHealth = (
 }
 
 const useServerHealth = (servers: Accessor<ServerConnection.Any[]>, fetcher: typeof fetch) => {
+  const active = useSessionActive()
   const [status, setStatus] = createStore({} as Record<ServerConnection.Key, ServerHealth | undefined>)
 
   createEffect(() => {
+    if (!active()) return
     const list = servers()
     let dead = false
 
@@ -168,10 +172,11 @@ const useMcpToggle = (input: {
   sdk: ReturnType<typeof useSDK>
   language: ReturnType<typeof useLanguage>
 }) => {
+  const active = useSessionActive()
   const [loading, setLoading] = createSignal<string | null>(null)
 
   const toggle = async (name: string) => {
-    if (loading()) return
+    if (!active() || loading()) return
     setLoading(name)
 
     try {
@@ -179,6 +184,7 @@ const useMcpToggle = (input: {
       await (status?.status === "connected"
         ? input.sdk.client.mcp.disconnect({ name })
         : input.sdk.client.mcp.connect({ name }))
+      if (!active()) return
       const result = await input.sdk.client.mcp.status()
       if (result.data) input.sync.set("mcp", result.data)
     } catch (err) {
@@ -204,6 +210,13 @@ export function StatusPopover() {
   const language = useLanguage()
   const navigate = useNavigate()
   const params = useParams()
+  const active = useSessionActive()
+  const tabs = useSessionTabs()
+  const [state, setState] = createStore({ open: false })
+
+  createEffect(() => {
+    if (!active()) setState("open", false)
+  })
 
   const fetcher = platform.fetch ?? globalThis.fetch
   const servers = createMemo(() => {
@@ -234,7 +247,7 @@ export function StatusPopover() {
     return serverHealthy && !anyMcpIssue
   })
   const [remote, remoteActions] = createResource(
-    () => server.current?.http,
+    () => active() && server.current?.http,
     async (http) => {
       const headers = new Headers()
       if (http.password) {
@@ -243,7 +256,7 @@ export function StatusPopover() {
       const res = await fetcher(`${http.url}/remote/api/info`, { headers })
       if (!res.ok) throw new Error(await res.text())
       const info = (await res.json()) as RemoteInfo
-      if (info.reason !== "loopback") return info
+      if (!active() || info.reason !== "loopback") return info
       const url = new URL(`${http.url}/remote/api/expose`)
       const dir = decode64(params.dir)
       if (dir) url.searchParams.set("directory", dir)
@@ -288,6 +301,7 @@ export function StatusPopover() {
     return "Phone remote is not exposed"
   })
   createEffect(() => {
+    if (!active()) return
     if (remote()?.tunnel?.status !== "starting") return
     const id = setInterval(() => void remoteActions.refetch(), 1_500)
     onCleanup(() => clearInterval(id))
@@ -336,7 +350,7 @@ export function StatusPopover() {
   }
   const startTunnel = async () => {
     const http = server.current?.http
-    if (!http || busy()) return
+    if (!active() || !http || busy()) return
     setBusy(true)
     try {
       const url = new URL(`${http.url}/remote/api/tunnel/start`)
@@ -364,12 +378,12 @@ export function StatusPopover() {
       })
     } finally {
       setBusy(false)
-      setTimeout(() => void remoteActions.refetch(), 800)
+      setTimeout(() => active() && void remoteActions.refetch(), 800)
     }
   }
   const stopTunnel = async () => {
     const http = server.current?.http
-    if (!http || busy()) return
+    if (!active() || !http || busy()) return
     setBusy(true)
     try {
       const res = await fetcher(`${http.url}/remote/api/tunnel`, {
@@ -391,8 +405,11 @@ export function StatusPopover() {
 
   return (
     <Popover
+      open={active() && state.open}
+      onOpenChange={(open) => setState("open", active() && open)}
       triggerAs={Button}
       triggerProps={{
+        disabled: !active(),
         variant: "ghost",
         class: "titlebar-icon w-6 h-6 p-0 box-border",
         "aria-label": language.t("status.popover.trigger"),
@@ -530,7 +547,8 @@ export function StatusPopover() {
                         }}
                         aria-disabled={isBlocked()}
                         onClick={() => {
-                          if (isBlocked()) return
+                          if (!active() || isBlocked()) return
+                          if (tabs?.switchServer) return tabs.switchServer(key)
                           server.setActive(key)
                           navigate("/")
                         }}
@@ -564,7 +582,15 @@ export function StatusPopover() {
                 <Button
                   variant="secondary"
                   class="mt-3 self-start h-8 px-3 py-1.5"
-                  onClick={() => dialog.show(() => <DialogSelectServer />, defaultServer.refresh)}
+                  onClick={() => {
+                    if (!active()) return
+                    dialog.show(() => {
+                      createEffect(() => {
+                        if (!active()) dialog.close()
+                      })
+                      return <DialogSelectServer />
+                    }, defaultServer.refresh)
+                  }}
                 >
                   {language.t("status.popover.action.manageServers")}
                 </Button>

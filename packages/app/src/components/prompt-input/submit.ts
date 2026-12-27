@@ -3,9 +3,12 @@ import { showToast } from "@opencode-ai/ui/toast"
 import { base64Encode } from "@opencode-ai/util/encode"
 import { useNavigate } from "@solidjs/router"
 import { useSessionID } from "@/context/session-id"
+import { useSessionActive, useSessionView } from "@/context/session-view"
 import type { Accessor } from "solid-js"
-import type { FileSelection } from "@/context/file"
+import { unwrap } from "solid-js/store"
+import { useComments } from "@/context/comments"
 import { useGlobalSync } from "@/context/global-sync"
+import * as Outbox from "@/context/global-sync/outbox"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { useLocal } from "@/context/local"
@@ -36,6 +39,7 @@ type PromptSubmitInput = {
   remoteTaskAvailable?: Accessor<boolean>
   agent?: Accessor<string | undefined>
   working: Accessor<boolean>
+  run?: Accessor<string | undefined>
   editor: () => HTMLDivElement | undefined
   queueScroll: () => void
   promptLength: (prompt: Prompt) => number
@@ -48,15 +52,6 @@ type PromptSubmitInput = {
   onSubmit?: () => void
 }
 
-type CommentItem = {
-  path: string
-  selection?: FileSelection
-  comment?: string
-  commentID?: string
-  commentOrigin?: "review" | "file"
-  preview?: string
-}
-
 export function createPromptSubmit(input: PromptSubmitInput) {
   const navigate = useNavigate()
   const sdk = useSDK()
@@ -65,9 +60,12 @@ export function createPromptSubmit(input: PromptSubmitInput) {
   const local = useLocal()
   const permission = usePermission()
   const prompt = usePrompt()
+  const comments = useComments()
   const layout = useLayout()
   const language = useLanguage()
   const params = useSessionID()
+  const active = useSessionActive()
+  const view = useSessionView()
 
   const errorMessage = (err: unknown) => {
     if (err && typeof err === "object" && "data" in err) {
@@ -100,36 +98,22 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       .catch(() => {})
   }
 
-  const restoreCommentItems = (items: CommentItem[]) => {
-    for (const item of items) {
-      prompt.context.add({
-        type: "file",
-        path: item.path,
-        selection: item.selection,
-        comment: item.comment,
-        commentID: item.commentID,
-        commentOrigin: item.commentOrigin,
-        preview: item.preview,
-      })
-    }
-  }
-
-  const removeCommentItems = (items: { key: string }[]) => {
-    for (const item of items) {
-      prompt.context.remove(item.key)
-    }
-  }
-
-  const handleSubmit = async (event: Event) => {
+  const handleSubmit = async (event: Event, priority: "normal" | "urgent" = "normal") => {
     event.preventDefault()
 
-    const currentPrompt = prompt.current()
+    const draft = prompt.capture()
+    const annotations = comments.capture()
+    const notes = structuredClone(unwrap(annotations.all()))
+    const currentPrompt = structuredClone(unwrap(draft.current()))
     const text = currentPrompt.map((part) => ("content" in part ? part.content : "")).join("")
-    const images = input.imageAttachments().slice()
+    const images = structuredClone(unwrap(input.imageAttachments()))
+    const context = structuredClone(unwrap(draft.context.items()))
+    const commentItems = context.filter((item) => item.type === "file" && !!item.comment?.trim())
     const mode = input.mode()
+    const runID = mode === "normal" && params.id ? input.run?.() : undefined
 
     if (text.trim().length === 0 && images.length === 0 && input.commentCount() === 0) {
-      if (input.working()) abort()
+      if (!runID && input.working()) abort()
       return
     }
 
@@ -165,9 +149,23 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     const isNewSession = !params.id
     const shouldAutoAccept = isNewSession && input.autoAccept()
     const worktreeSelection = input.newSessionWorktree?.() || "main"
+    const model = {
+      modelID: currentModel.id,
+      providerID: currentModel.provider.id,
+    }
+    const agent = input.agent?.() ?? currentAgent.name
+    const variant = local.model.variant.current()
+    const serviceTier = local.model.fast.available()
+      ? local.model.fast.enabled()
+        ? ("priority" as const)
+        : ("default" as const)
+      : undefined
+    const customCommand = text.startsWith("/") && sync.data.command.some((c) => c.name === text.split(" ")[0].slice(1))
 
     let sessionDirectory = projectDirectory
     let client = sdk.client
+    let session = input.info()
+    let href: string | undefined
 
     if (isNewSession) {
       if (worktreeSelection === "create") {
@@ -205,10 +203,9 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         globalSync.child(sessionDirectory)
       }
 
-      input.onNewSessionWorktreeReset?.()
+      if (active() && prompt.capture() === draft) input.onNewSessionWorktreeReset?.()
     }
 
-    let session = input.info()
     if (!session && isNewSession) {
       session = await client.session
         .create()
@@ -222,8 +219,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         })
       if (session) {
         if (shouldAutoAccept) permission.enableAutoAccept(session.id, sessionDirectory)
-        layout.handoff.setTabs(base64Encode(sessionDirectory), session.id)
-        navigate(`/${base64Encode(sessionDirectory)}/session/${session.id}`)
+        href = `/${base64Encode(sessionDirectory)}/session/${session.id}`
       }
     }
     if (!session) {
@@ -234,33 +230,34 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       return
     }
 
-    input.onSubmit?.()
-
-    const model = {
-      modelID: currentModel.id,
-      providerID: currentModel.provider.id,
-    }
-    const agent = input.agent?.() ?? currentAgent.name
-    const variant = local.model.variant.current()
-    const serviceTier = local.model.fast.available()
-      ? local.model.fast.enabled()
-        ? ("priority" as const)
-        : ("default" as const)
-      : undefined
-
     const clearInput = () => {
-      prompt.reset()
-      input.setMode("normal")
-      input.setPopover(null)
+      const current = prompt.capture() === draft
+      draft.reset()
+      annotations.clear()
+      if (current) {
+        input.setMode("normal")
+        input.setPopover(null)
+        if (active()) input.onSubmit?.()
+      }
+      if (!href) return
+      if (!view && active() && current) layout.handoff.setTabs(base64Encode(sessionDirectory), session.id)
+      // Promotion replaces this tab even when it is no longer the active view.
+      if (view) view.promote(href)
+      else if (active() && current) navigate(href)
     }
 
     const restoreInput = () => {
-      prompt.set(currentPrompt, input.promptLength(currentPrompt))
+      const target = prompt.capture(session.id, base64Encode(sessionDirectory))
+      target.set(currentPrompt, input.promptLength(currentPrompt))
+      context.forEach((item) => target.context.add(item))
+      comments.capture(session.id, base64Encode(sessionDirectory)).replace(notes)
+      if (prompt.capture() !== target) return
       input.setMode(mode)
       input.setPopover(null)
       requestAnimationFrame(() => {
+        if (!active() || prompt.capture() !== target) return
         const editor = input.editor()
-        if (!editor) return
+        if (!editor?.isConnected) return
         editor.focus()
         setCursorPosition(editor, input.promptLength(currentPrompt))
         input.queueScroll()
@@ -309,7 +306,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
     if (text.startsWith("/")) {
       const [cmdName, ...args] = text.split(" ")
       const commandName = cmdName.slice(1)
-      const customCommand = sync.data.command.find((c) => c.name === commandName)
       if (customCommand) {
         clearInput()
         const request = {
@@ -328,21 +324,16 @@ export function createPromptSubmit(input: PromptSubmitInput) {
             filename: attachment.filename,
           })),
         }
-        client.session
-          .command(request)
-          .catch((err) => {
-            showToast({
-              title: language.t("prompt.toast.commandSendFailed.title"),
-              description: formatServerError(err, language.t, language.t("common.requestFailed")),
-            })
-            restoreInput()
+        client.session.command(request).catch((err) => {
+          showToast({
+            title: language.t("prompt.toast.commandSendFailed.title"),
+            description: formatServerError(err, language.t, language.t("common.requestFailed")),
           })
+          restoreInput()
+        })
         return
       }
     }
-
-    const context = prompt.context.items().slice()
-    const commentItems = context.filter((item) => item.type === "file" && !!item.comment?.trim())
 
     const messageID = Identifier.ascending("message")
     const { requestParts, optimisticParts } = buildRequestParts({
@@ -355,6 +346,7 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       sessionDirectory,
     })
 
+    commentItems.forEach((item) => draft.context.remove(item.key))
     const optimisticMessage: Message = {
       id: messageID,
       sessionID: session.id,
@@ -364,6 +356,20 @@ export function createPromptSubmit(input: PromptSubmitInput) {
       model,
       variant,
       ...(serviceTier ? { serviceTier } : {}),
+    }
+
+    if (runID) {
+      const history = sync.data.message[session.id]?.filter((msg) => msg.role === "user") ?? []
+      const sent = Outbox.send(client, sync.set, {
+        message: optimisticMessage,
+        parts: optimisticParts,
+        request: requestParts,
+        runID,
+        priority,
+        after: Outbox.timeline(history, sync.data.outbox[session.id]).keys.at(-1),
+      })
+      clearInput()
+      return sent
     }
 
     const addOptimisticMessage = () =>
@@ -381,7 +387,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         messageID,
       })
 
-    removeCommentItems(commentItems)
     clearInput()
     addOptimisticMessage()
 
@@ -399,7 +404,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
           sync.set("session_status", session.id, { type: "idle" })
         }
         removeOptimisticMessage()
-        restoreCommentItems(commentItems)
         restoreInput()
       }
 
@@ -465,7 +469,6 @@ export function createPromptSubmit(input: PromptSubmitInput) {
         description: errorMessage(err),
       })
       removeOptimisticMessage()
-      restoreCommentItems(commentItems)
       restoreInput()
     })
   }

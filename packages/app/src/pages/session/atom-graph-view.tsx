@@ -1,7 +1,8 @@
-import { createEffect, createSignal, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Graph } from "@antv/g6"
 import type { ResearchAtomsListResponse } from "@opencode-ai/sdk/v2"
+import { useSessionActive } from "@/context/session-view"
 import { type GraphState, GraphStateManager } from "./graph-state-manager"
 
 type Atom = ResearchAtomsListResponse["atoms"][number]
@@ -95,6 +96,7 @@ export function AtomGraphView(props: {
   onAtomReference?: (atomId: string) => void
   researchProjectId: string
 }) {
+  const active = useSessionActive()
   let containerRef: HTMLDivElement | undefined
   let graph: Graph | undefined
   let stateManager: GraphStateManager
@@ -107,6 +109,7 @@ export function AtomGraphView(props: {
   let dimDebounceTimer: ReturnType<typeof setTimeout> | undefined
   let pendingDimNodeId = "" // "" = schedule clear, non-empty = schedule apply
   let buildTooltipFn: ((nodeId: string, mouseEvent?: MouseEvent) => void) | undefined
+  let tooltip: (HTMLDivElement & { cleanup?: () => void }) | undefined
 
   const [containerReady, setContainerReady] = createSignal(false)
   const [state, setState] = createStore({
@@ -167,7 +170,7 @@ export function AtomGraphView(props: {
     })
 
   const syncSize = () => {
-    if (!graph || !containerRef) return false
+    if (!active() || !graph || !containerRef) return false
 
     const width = containerRef.clientWidth
     const height = containerRef.clientHeight
@@ -269,6 +272,7 @@ export function AtomGraphView(props: {
     clearTimeout(dimDebounceTimer)
     pendingDimNodeId = nodeId
     dimDebounceTimer = setTimeout(() => {
+      if (!active()) return
       if (state.focusedNodeId) return // focused node manages its own dim
       if (pendingDimNodeId) {
         applyDimEffect(pendingDimNodeId)
@@ -355,7 +359,7 @@ export function AtomGraphView(props: {
   }
 
   const submitCreateAtom = async () => {
-    if (state.createSaving) return
+    if (!active() || state.createSaving) return
     const name = state.createName.trim()
     if (!name) {
       setState("createError", "Name is required")
@@ -386,9 +390,10 @@ export function AtomGraphView(props: {
   }
 
   const placePendingAtom = async () => {
-    if (!graph || !state.pendingAtomId) return
+    if (!active() || !graph || !state.pendingAtomId) return
 
     for (let i = 0; i < 12; i++) {
+      if (!active() || !graph) return
       const ok = graph.getNodeData().some((node: any) => String(node.id) === state.pendingAtomId)
       if (!ok) {
         await frame()
@@ -406,6 +411,7 @@ export function AtomGraphView(props: {
           },
         ])
         await graph.draw()
+        if (!active()) return
         applyDimEffect(state.pendingAtomId)
         setState({ selectedIds: [state.pendingAtomId], focusedNodeId: state.pendingAtomId })
         showAnchor(state.pendingAtomId)
@@ -568,13 +574,18 @@ export function AtomGraphView(props: {
   }
 
   const hideTooltip = () => {
-    const tooltip = document.getElementById("atom-tooltip")
     if (!tooltip) return
-    if ((tooltip as any).cleanup) {
-      ;(tooltip as any).cleanup()
-    }
+    tooltip.cleanup?.()
     tooltip.remove()
+    tooltip = undefined
   }
+
+  createEffect(() => {
+    if (active()) return
+    hideTooltip()
+    clearHideAnchor()
+    clearTimeout(dimDebounceTimer)
+  })
 
   const graphOptions = {
     autoFit: "view" as const,
@@ -743,10 +754,9 @@ export function AtomGraphView(props: {
     if (!graph) return
 
     const createTooltip = () => {
-      let tooltip = document.getElementById("atom-tooltip")
       if (!tooltip) {
         tooltip = document.createElement("div")
-        tooltip.id = "atom-tooltip"
+        tooltip.dataset.component = "atom-tooltip"
         tooltip.style.cssText = `
           position: fixed;
           pointer-events: none;
@@ -782,6 +792,7 @@ export function AtomGraphView(props: {
     }
 
     const buildTooltip = (nodeId: string, mouseEvent?: MouseEvent) => {
+      if (!active()) return
       const atom = props.atoms.find((a) => a.atom_id === nodeId)
       if (!atom) return
       const typeColor = TYPE_COLORS[atom.atom_type] ?? "#6366f1"
@@ -798,11 +809,7 @@ export function AtomGraphView(props: {
             : atom.atom_evidence_type
 
       // Remove any existing tooltip first
-      const existing = document.getElementById("atom-tooltip")
-      if (existing) {
-        if ((existing as any).cleanup) (existing as any).cleanup()
-        existing.remove()
-      }
+      hideTooltip()
 
       const tooltip = createTooltip()
       tooltip.innerHTML = `
@@ -890,15 +897,18 @@ export function AtomGraphView(props: {
 
       if (mouseEvent) {
         updateTooltipPosition(tooltip, mouseEvent)
-        const handleMouseMove = (e: MouseEvent) => updateTooltipPosition(tooltip, e)
+        const handleMouseMove = (e: MouseEvent) => {
+          if (active()) updateTooltipPosition(tooltip, e)
+        }
         document.addEventListener("mousemove", handleMouseMove)
-        ;(tooltip as any).cleanup = () => document.removeEventListener("mousemove", handleMouseMove)
+        tooltip.cleanup = () => document.removeEventListener("mousemove", handleMouseMove)
       }
     }
 
     buildTooltipFn = buildTooltip
 
     graph.on("node:pointerenter", (evt: any) => {
+      if (!active()) return
       const nodeId = evt.target?.id
       if (nodeId) {
         hoverNodeId = nodeId
@@ -919,13 +929,7 @@ export function AtomGraphView(props: {
       } else {
         clearNodeHover()
         scheduleDimEffect("")
-        const tooltip = document.getElementById("atom-tooltip")
-        if (tooltip) {
-          if ((tooltip as any).cleanup) {
-            ;(tooltip as any).cleanup()
-          }
-          tooltip.remove()
-        }
+        hideTooltip()
       }
     })
   }
@@ -940,6 +944,7 @@ export function AtomGraphView(props: {
       syncSize()
 
       graph.on("node:click", (evt: any) => {
+        if (!active()) return
         if (state.dragging || state.active || state.confirmOpen || state.createOpen) return
         closeMenu()
         const nodeId = evt.target?.id
@@ -960,13 +965,7 @@ export function AtomGraphView(props: {
             setState({ focusedNodeId: "", selectedIds: [] })
             clearDimEffect()
             hideAnchor()
-            const tooltip = document.getElementById("atom-tooltip")
-            if (tooltip) {
-              if ((tooltip as any).cleanup) {
-                ;(tooltip as any).cleanup()
-              }
-              tooltip.remove()
-            }
+            hideTooltip()
           } else {
             // Pin new node (may be switching from another pinned node)
             setState({ focusedNodeId: nodeId, selectedIds: [nodeId] })
@@ -1059,13 +1058,7 @@ export function AtomGraphView(props: {
         clearTimeout(dimDebounceTimer)
         closeCreateForm()
         if (state.focusedNodeId) {
-          const tooltip = document.getElementById("atom-tooltip")
-          if (tooltip) {
-            if ((tooltip as any).cleanup) {
-              ;(tooltip as any).cleanup()
-            }
-            tooltip.remove()
-          }
+          hideTooltip()
         }
         setState({ selectedIds: [], focusedNodeId: "", layoutMenuOpen: false })
         clearNodeHover()
@@ -1162,7 +1155,7 @@ export function AtomGraphView(props: {
   }
 
   const saveCurrentState = () => {
-    if (!graph || !stateManager) return
+    if (!active() || !graph || !stateManager) return
 
     try {
       const positions: Record<string, { x: number; y: number }> = {}
@@ -1232,12 +1225,13 @@ export function AtomGraphView(props: {
   }
 
   const triggerAutoLayout = async (type?: string) => {
-    if (!graph || !stateManager) return
+    if (!active() || !graph || !stateManager) return
     const layoutType = type ?? state.layoutType
     stateManager.clearState()
     if (!syncSize()) return
     await graph.setLayout(LAYOUT_CONFIGS[layoutType] as any)
     await frame()
+    if (!active() || !graph) return
     await graph.layout()
     await fit()
     saveCurrentState()
@@ -1261,14 +1255,19 @@ export function AtomGraphView(props: {
     }
   }
 
+  const snapshot = createMemo(() => [props.atoms, props.relations, props.externalAtomIds, props.scopeId])
+  let rendered: object | undefined
   createEffect(() => {
-    const atoms = props.atoms
-    const relations = props.relations
-    const external = props.externalAtomIds
-    const scope = props.scopeId
+    if (!active()) return
+    const next = snapshot()
     const ready = containerReady()
 
     if (!ready || !containerRef) return
+    if (rendered === next) {
+      syncSize()
+      return
+    }
+    rendered = next
 
     if (!graph) {
       initGraph()
@@ -1284,6 +1283,7 @@ export function AtomGraphView(props: {
   })
 
   createEffect(() => {
+    if (!active()) return
     const id = state.pendingAtomId
     props.atoms.length
     if (!id) return
@@ -1351,10 +1351,12 @@ export function AtomGraphView(props: {
   })
 
   createEffect(() => {
+    if (!active()) return
     const deleting = state.deleting
     const confirmOpen = state.confirmOpen
 
     const onKey = (evt: KeyboardEvent) => {
+      if (!active() || evt.defaultPrevented || !containerRef?.getClientRects().length) return
       if (evt.key === "Escape" && state.createOpen) {
         evt.preventDefault()
         closeCreateForm()
@@ -1388,13 +1390,7 @@ export function AtomGraphView(props: {
       saveCurrentState()
     }
 
-    const tooltip = document.getElementById("atom-tooltip")
-    if (tooltip) {
-      if ((tooltip as any).cleanup) {
-        ;(tooltip as any).cleanup()
-      }
-      tooltip.remove()
-    }
+    hideTooltip()
 
     if (graph) {
       try {
@@ -1446,7 +1442,7 @@ export function AtomGraphView(props: {
   const relationTarget = () => props.atoms.find((item) => item.atom_id === state.relationTargetId)
 
   const submitRelation = async () => {
-    if (state.saving || !state.sourceId || !state.targetId || !state.relationType) return
+    if (!active() || state.saving || !state.sourceId || !state.targetId || !state.relationType) return
 
     setState("saving", true)
     setState("error", "")
@@ -1467,6 +1463,7 @@ export function AtomGraphView(props: {
   }
 
   const updateRelation = async (next: RelationType) => {
+    if (!active()) return
     if (
       state.saving ||
       state.relationDeleting ||
@@ -1503,6 +1500,7 @@ export function AtomGraphView(props: {
   }
 
   const removeRelation = async () => {
+    if (!active()) return
     if (
       state.saving ||
       state.relationDeleting ||
@@ -1533,7 +1531,7 @@ export function AtomGraphView(props: {
   }
 
   const removeAtom = async () => {
-    if (state.deleteIds.length === 0 || state.deleting) return
+    if (!active() || state.deleteIds.length === 0 || state.deleting) return
 
     resetNodeVisualState()
     setState("deleting", true)
@@ -1713,7 +1711,7 @@ export function AtomGraphView(props: {
                 }}
                 placeholder="e.g. Gradient stability bound"
                 class="h-9 rounded-lg border border-white/10 bg-white/5 px-3 text-[13px] text-[#e2e8f0] outline-none transition-colors placeholder:text-[#475569] focus:border-cyan-400/60"
-                autofocus
+                autofocus={active()}
               />
             </div>
             <div class="flex flex-col gap-1.5">

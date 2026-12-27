@@ -1,11 +1,14 @@
 import { createStore } from "solid-js/store"
-import { batch, createMemo } from "solid-js"
+import { batch, createEffect, createMemo, untrack } from "solid-js"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { useSDK } from "./sdk"
 import { useSync } from "./sync"
 import { base64Encode } from "@opencode-ai/util/encode"
 import { useProviders } from "@/hooks/use-providers"
 import { useModels } from "@/context/models"
+import { useSessionTabs } from "@/context/session-tabs"
+import { useSessionView } from "@/context/session-view"
+import type { SessionSelection } from "@/utils/session-tabs"
 import { cycleModelVariant, getConfiguredAgentVariant, resolveModelVariant } from "./model-variant"
 
 export type ModelKey = { providerID: string; modelID: string }
@@ -15,6 +18,15 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
   init: () => {
     const sdk = useSDK()
     const sync = useSync()
+    const tabs = useSessionTabs()
+    const view = useSessionView()
+    const scoped = !!tabs && !!view
+    const [store, setStore] = createStore<SessionSelection>({ model: {}, variant: {}, initialized: false })
+    const selection = () => (scoped ? (tabs.selection(view.id) ?? store) : store)
+    const update = (value: Partial<SessionSelection>) => {
+      if (scoped) return tabs.setSelection(view.id, value)
+      setStore(value)
+    }
     const providers = useProviders()
     const connected = createMemo(() => new Set(providers.connected().map((provider) => provider.id)))
 
@@ -35,69 +47,54 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
     const agent = (() => {
       const list = createMemo(() => sync.data.agent.filter((x) => x.mode !== "subagent" && !x.hidden))
-      const models = useModels()
-
-      const [store, setStore] = createStore<{
-        current?: string
-      }>({
-        current: list()[0]?.name,
-      })
       return {
         list,
         current() {
           const available = list()
           if (available.length === 0) return undefined
-          return available.find((x) => x.name === store.current) ?? available[0]
+          return available.find((x) => x.name === selection().agent) ?? available[0]
         },
         set(name: string | undefined) {
           const available = list()
           if (available.length === 0) {
-            setStore("current", undefined)
+            update({ agent: undefined })
             return
           }
           const match = name ? available.find((x) => x.name === name) : undefined
           const value = match ?? available[0]
           if (!value) return
-          setStore("current", value.name)
+          update({ agent: value.name })
           if (!value.model) return
           setModel({
             providerID: value.model.providerID,
             modelID: value.model.modelID,
           })
-          if (value.variant)
-            models.variant.set({ providerID: value.model.providerID, modelID: value.model.modelID }, value.variant)
+          if (value.variant && isModelValid(value.model)) model.variant.set(value.variant)
         },
         move(direction: 1 | -1) {
           const available = list()
           if (available.length === 0) {
-            setStore("current", undefined)
+            update({ agent: undefined })
             return
           }
-          let next = available.findIndex((x) => x.name === store.current) + direction
+          let next = available.findIndex((x) => x.name === selection().agent) + direction
           if (next < 0) next = available.length - 1
           if (next >= available.length) next = 0
           const value = available[next]
           if (!value) return
-          setStore("current", value.name)
+          update({ agent: value.name })
           if (!value.model) return
           setModel({
             providerID: value.model.providerID,
             modelID: value.model.modelID,
           })
-          if (value.variant)
-            models.variant.set({ providerID: value.model.providerID, modelID: value.model.modelID }, value.variant)
+          if (value.variant && isModelValid(value.model)) model.variant.set(value.variant)
         },
       }
     })()
 
     const model = (() => {
       const models = useModels()
-
-      const [ephemeral, setEphemeral] = createStore<{
-        model: Record<string, ModelKey | undefined>
-      }>({
-        model: {},
-      })
 
       const resolveConfigured = () => {
         if (!sync.data.config.model) return
@@ -136,7 +133,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         const a = agent.current()
         if (!a) return undefined
         const key = getFirstValidModel(
-          () => ephemeral.model[a.name],
+          () => selection().model[a.name],
           () => a.model,
           fallbackModel,
         )
@@ -173,7 +170,9 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         batch(() => {
           const currentAgent = agent.current()
           const next = model ?? fallbackModel()
-          if (currentAgent) setEphemeral("model", currentAgent.name, next)
+          if (currentAgent && next) {
+            update({ model: { ...selection().model, [currentAgent.name]: next }, initialized: true })
+          }
           if (model) models.setVisibility(model, true)
           if (options?.recent && model) models.recent.push(model)
         })
@@ -181,8 +180,32 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       setModel = set
 
+      createEffect(() => {
+        if (!scoped || !models.ready()) return
+        const a = agent.current()
+        const m = current()
+        if (!a || !m) return
+        untrack(() => {
+          const key = `${m.provider.id}/${m.id}`
+          // Recents are shared picker preferences, never a live selection for an existing tab.
+          const model = selection().model[a.name]
+          if (!model || !isModelValid(model)) {
+            update({ model: { ...selection().model, [a.name]: { providerID: m.provider.id, modelID: m.id } } })
+          }
+          if (!(key in selection().variant)) {
+            update({
+              variant: {
+                ...selection().variant,
+                [key]: models.variant.get({ providerID: m.provider.id, modelID: m.id }) ?? null,
+              },
+            })
+          }
+        })
+      })
+
       return {
         ready: models.ready,
+        initialized: () => scoped && selection().initialized,
         current,
         recent,
         list: models.list,
@@ -207,6 +230,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           selected() {
             const m = current()
             if (!m) return undefined
+            if (scoped) return selection().variant[`${m.provider.id}/${m.id}`] ?? undefined
             return models.variant.get({ providerID: m.provider.id, modelID: m.id })
           },
           current() {
@@ -225,6 +249,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           set(value: string | undefined) {
             const m = current()
             if (!m) return
+            if (scoped) {
+              update({
+                variant: { ...selection().variant, [`${m.provider.id}/${m.id}`]: value ?? null },
+                initialized: true,
+              })
+              return
+            }
             models.variant.set({ providerID: m.provider.id, modelID: m.id }, value)
           },
           cycle() {

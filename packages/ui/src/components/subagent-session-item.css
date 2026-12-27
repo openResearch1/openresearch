@@ -47,42 +47,12 @@
   }
 
   [data-slot="subagent-session-agent"] {
-    flex-shrink: 0;
+    min-width: 0;
+    max-width: 42%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
     font-weight: var(--font-weight-medium);
-
-    &[data-tone="atom"],
-    &[data-tone="cyan"] {
-      color: var(--syntax-info);
-    }
-
-    &[data-tone="experiment"],
-    &[data-tone="violet"] {
-      color: var(--syntax-property);
-    }
-
-    &[data-tone="explore"],
-    &[data-tone="lime"] {
-      color: var(--syntax-warning);
-    }
-
-    &[data-tone="general"],
-    &[data-tone="blue"] {
-      color: var(--text-interactive-base);
-    }
-
-    &[data-tone="build"],
-    &[data-tone="orange"] {
-      color: var(--syntax-primitive);
-    }
-
-    &[data-tone="plan"],
-    &[data-tone="rose"] {
-      color: var(--icon-info-base);
-    }
-
-    &[data-tone="research"] {
-      color: var(--syntax-string);
-    }
   }
 
   [data-slot="subagent-session-title"] {

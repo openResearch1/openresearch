@@ -23,6 +23,20 @@ const question = (id: string, sessionID: string) =>
   }) as QuestionRequest
 
 describe("sessionPermissionRequest", () => {
+  test("reuses a supplied children map without scanning all session metadata", () => {
+    const sessions = new Proxy([] as Session[], {
+      get() {
+        throw new Error("Unexpected full session scan")
+      },
+    })
+    const children = new Map([
+      ["root", ["child"]],
+      ["child", ["grand", "root"]],
+    ])
+    const permissions = { grand: [permission("perm-grand", "grand")] }
+    expect(sessionPermissionRequest(sessions, permissions, "root", undefined, children)?.id).toBe("perm-grand")
+    expect(sessionPermissionRequest(sessions, permissions, "root", () => false, children)).toBeUndefined()
+  })
   test("prefers the current session permission", () => {
     const sessions = [session({ id: "root" }), session({ id: "child", parentID: "root" })]
     const permissions = {

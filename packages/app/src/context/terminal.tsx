@@ -1,10 +1,29 @@
-import { createStore, produce } from "solid-js/store"
-import { createSimpleContext } from "@opencode-ai/ui/context"
-import { batch, createEffect, createMemo, createRoot, on, onCleanup } from "solid-js"
 import { useParams } from "@solidjs/router"
+import { createGlobalEmitter } from "@solid-primitives/event-bus"
+import {
+  batch,
+  createComponent,
+  createContext,
+  createEffect,
+  createMemo,
+  createRoot,
+  getOwner,
+  on,
+  onCleanup,
+  untrack,
+  useContext,
+  type ParentProps,
+} from "solid-js"
+import { createStore, produce } from "solid-js/store"
+
+import type { Event } from "@opencode-ai/sdk/v2/client"
+import { createSimpleContext } from "@opencode-ai/ui/context"
+
 import { useSDK } from "./sdk"
+import { useGlobalSDK } from "./global-sdk"
 import type { Platform } from "./platform"
 import { useLayout } from "./layout"
+import { useSessionActive, useSessionScope } from "./session-view"
 import { Persist, persisted, removePersisted } from "@/utils/persist"
 
 export type LocalPTY = {
@@ -38,9 +57,80 @@ type TerminalSession = ReturnType<typeof createWorkspaceTerminalSession>
 type TerminalCacheEntry = {
   value: TerminalSession
   dispose: VoidFunction
+  refs: number
 }
 
 const caches = new Set<Map<string, TerminalCacheEntry>>()
+const WorkspaceTerminalContext = createContext<ReturnType<typeof createTerminalCache>>()
+
+function createTerminalCache(load: (dir: string, directory: string, id?: string) => TerminalSession) {
+  const owner = getOwner()
+  const cache = new Map<string, TerminalCacheEntry>()
+  caches.add(cache)
+
+  onCleanup(() => {
+    caches.delete(cache)
+    for (const entry of cache.values()) entry.dispose()
+    cache.clear()
+  })
+
+  const prune = () => {
+    for (const [key, entry] of cache) {
+      if (cache.size <= MAX_TERMINAL_SESSIONS) return
+      if (entry.refs) continue
+      entry.dispose()
+      cache.delete(key)
+    }
+  }
+
+  return (dir: string, directory: string, id?: string) => {
+    const key = getWorkspaceTerminalCacheKey(dir)
+    // Anchor roots to the cache owner, not the view or memo acquiring them.
+    const entry =
+      cache.get(key) ?? createRoot((dispose) => ({ value: load(dir, directory, id), dispose, refs: 0 }), owner)
+    cache.delete(key)
+    cache.set(key, entry)
+    entry.refs++
+    prune()
+    onCleanup(() => {
+      entry.refs--
+      prune()
+    })
+    return entry.value
+  }
+}
+
+export function WorkspaceTerminalProvider(props: ParentProps) {
+  const sdk = useGlobalSDK()
+  const cache = createTerminalCache((dir, directory, id) => {
+    // The originating view may unmount; keep its directory but not its SDK lifetime.
+    const client = createMemo(() => sdk.createClient({ directory, throwOnError: true }))
+    const event = createGlobalEmitter<{ [K in Event["type"]]: Extract<Event, { type: K }> }>()
+    const value = createWorkspaceTerminalSession(
+      {
+        get client() {
+          return client()
+        },
+        event,
+      },
+      dir,
+      id,
+    )
+    onCleanup(
+      sdk.event.on(directory, (data) => {
+        if (data.type === "pty.created") value.attachRemote(data.properties.info)
+        event.emit(data.type, data)
+      }),
+    )
+    return value
+  })
+  return createComponent(WorkspaceTerminalContext.Provider, {
+    value: cache,
+    get children() {
+      return props.children
+    },
+  })
+}
 
 const trimTerminal = (pty: LocalPTY) => {
   if (!pty.buffer && pty.cursor === undefined && pty.scrollY === undefined) return pty
@@ -72,7 +162,11 @@ export function clearWorkspaceTerminals(dir: string, sessionIDs?: string[], plat
   }
 }
 
-function createWorkspaceTerminalSession(sdk: ReturnType<typeof useSDK>, dir: string, legacySessionID?: string) {
+function createWorkspaceTerminalSession(
+  sdk: Pick<ReturnType<typeof useSDK>, "client" | "event">,
+  dir: string,
+  legacySessionID?: string,
+) {
   const legacy = getLegacyTerminalStorageKeys(dir, legacySessionID)
 
   const numberFromTitle = (title: string) => {
@@ -125,7 +219,9 @@ function createWorkspaceTerminalSession(sdk: ReturnType<typeof useSDK>, dir: str
       }),
     )
 
-    return Array.from({ length: existing.size + 1 }, (_, index) => index + 1).find((number) => !existing.has(number)) ?? 1
+    return (
+      Array.from({ length: existing.size + 1 }, (_, index) => index + 1).find((number) => !existing.has(number)) ?? 1
+    )
   }
 
   const removeExited = (id: string) => {
@@ -208,7 +304,13 @@ function createWorkspaceTerminalSession(sdk: ReturnType<typeof useSDK>, dir: str
         .createRemote({ serverId, title })
         .then(
           (pty: {
-            data?: { id?: string; title?: string; remote_server_id?: string; remote_label?: string; type?: "local" | "remote" }
+            data?: {
+              id?: string
+              title?: string
+              remote_server_id?: string
+              remote_label?: string
+              type?: "local" | "remote"
+            }
           }) => {
             const id = pty.data?.id
             if (!id) return
@@ -290,18 +392,19 @@ function createWorkspaceTerminalSession(sdk: ReturnType<typeof useSDK>, dir: str
       const index = store.all.findIndex((x) => x.id === id)
       const pty = store.all[index]
       if (!pty) return
-      const clone = await (pty.remoteServerId
-        ? sdk.client.pty.createRemote({
-            serverId: pty.remoteServerId,
-            title: pty.title,
-          })
-        : sdk.client.pty.create({
-            title: pty.title,
-          }))
-        .catch((error: unknown) => {
-          console.error("Failed to clone terminal", error)
-          return undefined
-        })
+      const clone = await (
+        pty.remoteServerId
+          ? sdk.client.pty.createRemote({
+              serverId: pty.remoteServerId,
+              title: pty.title,
+            })
+          : sdk.client.pty.create({
+              title: pty.title,
+            })
+      ).catch((error: unknown) => {
+        console.error("Failed to clone terminal", error)
+        return undefined
+      })
       if (!clone?.data) return
 
       const active = store.active === pty.id
@@ -382,51 +485,17 @@ export const { use: useTerminal, provider: TerminalProvider } = createSimpleCont
     const sdk = useSDK()
     const layout = useLayout()
     const params = useParams()
-    const cache = new Map<string, TerminalCacheEntry>()
-
-    caches.add(cache)
-    onCleanup(() => caches.delete(cache))
-
-    const disposeAll = () => {
-      for (const entry of cache.values()) {
-        entry.dispose()
-      }
-      cache.clear()
-    }
-
-    onCleanup(disposeAll)
-
-    const prune = () => {
-      while (cache.size > MAX_TERMINAL_SESSIONS) {
-        const first = cache.keys().next().value
-        if (!first) return
-        const entry = cache.get(first)
-        entry?.dispose()
-        cache.delete(first)
-      }
-    }
-
-    const loadWorkspace = (dir: string, legacySessionID?: string) => {
-      // Terminals are workspace-scoped so tabs persist while switching sessions in the same directory.
-      const key = getWorkspaceTerminalCacheKey(dir)
-      const existing = cache.get(key)
-      if (existing) {
-        cache.delete(key)
-        cache.set(key, existing)
-        return existing.value
-      }
-
-      const entry = createRoot((dispose) => ({
-        value: createWorkspaceTerminalSession(sdk, dir, legacySessionID),
-        dispose,
-      }))
-
-      cache.set(key, entry)
-      prune()
-      return entry.value
-    }
-
-    const workspace = createMemo(() => loadWorkspace(params.dir!, params.id))
+    const active = useSessionActive()
+    const session = useSessionScope()
+    const pool = useContext(WorkspaceTerminalContext)
+    const cache = pool ?? createTerminalCache((dir, _, id) => createWorkspaceTerminalSession(sdk, dir, id))
+    const workspace = createMemo(() =>
+      cache(
+        params.dir!,
+        sdk.directory,
+        untrack(() => params.id),
+      ),
+    )
 
     const unsubCreated = sdk.event.on(
       "pty.created",
@@ -443,21 +512,22 @@ export const { use: useTerminal, provider: TerminalProvider } = createSimpleCont
       }) => {
         const info = event.properties.info
         if (!info || info.type !== "remote") return
-        workspace().attachRemote(info)
-        if (!params.dir) return
-        layout.view(`${params.dir}${params.id ? "/" + params.id : ""}`).terminal.open()
+        if (!pool) workspace().attachRemote(info)
+        if (!active() || !params.dir) return
+        layout.view(`${params.dir}${session() ? "/" + session() : ""}`).terminal.open()
       },
     )
     onCleanup(unsubCreated)
 
     createEffect(
       on(
-        () => ({ dir: params.dir, id: params.id }),
+        () => ({ dir: params.dir, id: params.id, workspace: workspace() }),
         (next, prev) => {
+          if (pool) return
           if (!prev?.dir) return
           if (next.dir === prev.dir && next.id === prev.id) return
           if (next.dir === prev.dir && next.id) return
-          loadWorkspace(prev.dir, prev.id).trimAll()
+          prev.workspace.trimAll()
         },
         { defer: true },
       ),

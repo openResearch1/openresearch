@@ -1,5 +1,5 @@
 import { AssistantMessage, type FileDiff, Message as MessageType, Part as PartType } from "@opencode-ai/sdk/v2/client"
-import type { SessionStatus } from "@opencode-ai/sdk/v2"
+import type { SessionStatus, UserMessage } from "@opencode-ai/sdk/v2"
 import { useData } from "../context"
 import { useFileComponent } from "../context/file"
 
@@ -140,6 +140,7 @@ export function SessionTurn(
   props: ParentProps<{
     sessionID: string
     messageID: string
+    preview?: { message: UserMessage; parts: PartType[] }
     animate?: boolean
     showReasoningSummaries?: boolean
     shellToolDefaultOpen?: boolean
@@ -183,7 +184,7 @@ export function SessionTurn(
 
   const message = createMemo(() => {
     const index = messageIndex()
-    if (index < 0) return undefined
+    if (index < 0) return props.preview?.message
 
     const messages = allMessages() ?? emptyMessages
     const msg = messages[index]
@@ -195,6 +196,7 @@ export function SessionTurn(
   const active = createMemo(() => props.active ?? false)
   const queued = createMemo(() => props.queued ?? false)
   const parts = createMemo(() => {
+    if (props.preview) return props.preview.parts
     const msg = message()
     if (!msg) return emptyParts
     return list(data.store.part?.[msg.id], emptyParts)
@@ -554,17 +556,17 @@ export function SessionTurn(
         class={props.classes?.content}
       >
         <div onClick={autoScroll.handleInteraction}>
-          <Show when={message()} keyed>
+          <Show when={message()}>
             {(msg) => (
               <div
                 ref={autoScroll.contentRef}
-                data-message={msg.id}
+                data-message={msg().id}
                 data-slot="session-turn-message-container"
                 class={props.classes?.container}
               >
                 <div data-slot="session-turn-message-content" aria-live="off">
                   <UserMessageDisplay
-                    message={msg}
+                    message={msg()}
                     parts={parts()}
                     interrupted={interrupted()}
                     animate={props.animate}
@@ -575,7 +577,7 @@ export function SessionTurn(
                   {(part) => (
                     <GrowBox animate={props.animate !== false} fade gap={8} class="w-full min-w-0">
                       <div data-slot="session-turn-compaction">
-                        <Part part={part()} message={msg} hideDetails />
+                        <Part part={part()} message={msg()} hideDetails />
                       </div>
                     </GrowBox>
                   )}

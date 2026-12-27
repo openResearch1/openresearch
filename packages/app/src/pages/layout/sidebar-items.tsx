@@ -1,5 +1,6 @@
 import type { Message, Session, TextPart, UserMessage } from "@opencode-ai/sdk/v2/client"
 import { Avatar } from "@opencode-ai/ui/avatar"
+import { Button } from "@opencode-ai/ui/button"
 import { HoverCard } from "@opencode-ai/ui/hover-card"
 import { Icon } from "@opencode-ai/ui/icon"
 import { IconButton } from "@opencode-ai/ui/icon-button"
@@ -17,7 +18,7 @@ import { useNotification } from "@/context/notification"
 import { usePermission } from "@/context/permission"
 import { agentColor } from "@/utils/agent"
 import { sessionPermissionRequest } from "../session/composer/session-request-tree"
-import { hasProjectPermissions } from "./helpers"
+import { errorMessage, hasProjectPermissions } from "./helpers"
 
 const OPENCODE_PROJECT_ID = "4b0ea68d7af9a6031a7ffda7ad66e0cb83315750"
 
@@ -25,15 +26,15 @@ export const ProjectIcon = (props: { project: LocalProject; class?: string; noti
   const globalSync = useGlobalSync()
   const notification = useNotification()
   const permission = usePermission()
-  const dirs = createMemo(() => [props.project.worktree, ...(props.project.sandboxes ?? [])])
+  const dirs = createMemo(() => (props.notify ? [props.project.worktree, ...(props.project.sandboxes ?? [])] : []))
   const unseenCount = createMemo(() =>
     dirs().reduce((total, directory) => total + notification.project.unseenCount(directory), 0),
   )
   const hasError = createMemo(() => dirs().some((directory) => notification.project.unseenHasError(directory)))
   const hasPermissions = createMemo(() =>
     dirs().some((directory) => {
-      const [store] = globalSync.child(directory, { bootstrap: false })
-      return hasProjectPermissions(store.permission, (item) => !permission.autoResponds(item, directory))
+      const store = globalSync.peek(directory)
+      return !!store && hasProjectPermissions(store.permission, (item) => !permission.autoResponds(item, directory))
     }),
   )
   const notify = createMemo(() => props.notify && (hasPermissions() || unseenCount() > 0))
@@ -196,9 +197,13 @@ export const SessionItem = (props: SessionItemProps): JSX.Element => {
   const hasError = createMemo(() => notification.session.unseenHasError(props.session.id))
   const [sessionStore] = globalSync.child(props.session.directory)
   const hasPermissions = createMemo(() => {
-    return !!sessionPermissionRequest(sessionStore.session, sessionStore.permission, props.session.id, (item) => {
-      return !permission.autoResponds(item, props.session.directory)
-    })
+    return !!sessionPermissionRequest(
+      sessionStore.session,
+      sessionStore.permission,
+      props.session.id,
+      (item) => !permission.autoResponds(item, props.session.directory),
+      props.children,
+    )
   })
   const isWorking = createMemo(() => {
     if (hasPermissions()) return false
@@ -304,7 +309,7 @@ export const SessionItem = (props: SessionItemProps): JSX.Element => {
             if (!isActive())
               layout.pendingMessage.set(`${base64Encode(props.session.directory)}/${props.session.id}`, message.id)
 
-            navigate(`${props.slug}/session/${props.session.id}#message-${message.id}`)
+            navigate(`/${props.slug}/session/${props.session.id}#message-${message.id}`)
           }}
           trigger={item}
         />
@@ -394,6 +399,18 @@ export const SessionSkeleton = (props: { count?: number }): JSX.Element => {
       <For each={items}>
         {() => <div class="h-8 w-full rounded-md bg-surface-raised-base opacity-60 animate-pulse" />}
       </For>
+    </div>
+  )
+}
+
+export const SessionLoadError = (props: { error: unknown; retry: () => unknown; loading?: boolean }): JSX.Element => {
+  const language = useLanguage()
+  return (
+    <div role="alert" class="flex items-center gap-2 px-3 py-2 text-12-regular text-text-weak">
+      <span class="min-w-0 flex-1 break-words">{errorMessage(props.error, language.t("common.requestFailed"))}</span>
+      <Button variant="ghost" size="small" disabled={props.loading} onClick={() => props.retry()}>
+        {language.t("project.sessions.retry")}
+      </Button>
     </div>
   )
 }

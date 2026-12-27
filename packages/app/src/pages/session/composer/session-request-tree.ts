@@ -5,16 +5,19 @@ function sessionTreeRequest<T>(
   request: Record<string, T[] | undefined>,
   sessionID?: string,
   include: (item: T) => boolean = () => true,
+  children?: ReadonlyMap<string, string[]>,
 ) {
   if (!sessionID) return
 
-  const map = session.reduce((acc, item) => {
-    if (!item.parentID) return acc
-    const list = acc.get(item.parentID)
-    if (list) list.push(item.id)
-    if (!list) acc.set(item.parentID, [item.id])
-    return acc
-  }, new Map<string, string[]>())
+  const map =
+    children ??
+    session.reduce((acc, item) => {
+      if (!item.parentID) return acc
+      const list = acc.get(item.parentID)
+      if (list) list.push(item.id)
+      if (!list) acc.set(item.parentID, [item.id])
+      return acc
+    }, new Map<string, string[]>())
 
   const seen = new Set([sessionID])
   const ids = [sessionID]
@@ -38,8 +41,9 @@ export function sessionPermissionRequest(
   request: Record<string, PermissionRequest[] | undefined>,
   sessionID?: string,
   include?: (item: PermissionRequest) => boolean,
+  children?: ReadonlyMap<string, string[]>,
 ) {
-  return sessionTreeRequest(session, request, sessionID, include)
+  return sessionTreeRequest(session, request, sessionID, include, children)
 }
 
 export function sessionQuestionRequest(

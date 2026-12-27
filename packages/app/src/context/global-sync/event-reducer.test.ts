@@ -6,12 +6,14 @@ import type {
   Project,
   QuestionRequest,
   Session,
+  UserMessage,
   WorkflowMetadata,
 } from "@opencode-ai/sdk/v2/client"
 import { createStore } from "solid-js/store"
 import type { State } from "./types"
 import { reconcileSessionStatus } from "./bootstrap"
 import { applyDirectoryEvent, applyGlobalEvent, cleanupDroppedSessionCaches } from "./event-reducer"
+import * as Outbox from "./outbox"
 
 const rootSession = (input: { id: string; parentID?: string; archived?: number }) =>
   ({
@@ -96,6 +98,7 @@ const baseState = (input: Partial<State> = {}) =>
     session: [],
     sessionTotal: 0,
     session_status: {},
+    outbox: {},
     session_diff: {},
     todo: {},
     workflow: {},
@@ -109,6 +112,47 @@ const baseState = (input: Partial<State> = {}) =>
     part: {},
     ...input,
   }) as State
+
+test("steering keeps one stable turn through delayed, duplicate and multipart events", () => {
+  const sessionID = "ses_run"
+  const first = userMessage("msg_first", sessionID)
+  const preview = (id: string, after: string): Outbox.Outgoing => ({
+    message: userMessage(id, sessionID) as UserMessage,
+    parts: [textPart(`prt_${id}`, sessionID, id)],
+    request: [{ type: "text", text: id }],
+    priority: "normal",
+    runID: "active",
+    after,
+  })
+  const a = preview("msg_a", first.id)
+  const b = preview("msg_b", a.message.id)
+  const [store, setStore] = createStore(
+    baseState({ message: { [sessionID]: [first] }, outbox: { [sessionID]: [a, b] } }),
+  )
+  const emit = (type: string, properties: unknown) =>
+    applyDirectoryEvent({ event: { type, properties }, directory: "/tmp", store, setStore, push() {}, loadLsp() {} })
+  const turns = () => Outbox.timeline(store.message[sessionID].filter((m) => m.role === "user"), store.outbox[sessionID])
+  const keys = [first.id, a.message.id, b.message.id]
+  expect(turns().keys).toEqual(keys)
+  const info = { ...a.message, id: "msg_server", clientMessageID: a.message.id, initialPartCount: 2, time: { created: 3 } }
+  emit("message.updated", { info })
+  const part = textPart("prt_first", sessionID, info.id)
+  emit("message.part.updated", { part })
+  emit("message.part.updated", { part })
+  expect(turns().keys).toEqual(keys)
+  expect(turns().previews.get(a.message.id)?.parts).toEqual(a.parts)
+  emit("message.part.updated", { part: textPart("prt_second", sessionID, info.id) })
+  emit("message.updated", { info })
+  expect(turns().keys).toEqual(keys)
+  expect(turns().history.get(a.message.id)?.id).toBe(info.id)
+  expect(turns().previews.has(a.message.id)).toBe(false)
+  expect(store.part[info.id]).toHaveLength(2)
+  expect(store.outbox[sessionID]).toEqual([b])
+  emit("session.status", { sessionID, status: { type: "idle" } })
+  expect(Outbox.issue(b, store.session_status[sessionID])).toBe("stopped")
+  emit("message.updated", { info: userMessage("msg_next", sessionID, 5) })
+  expect(turns().keys).toEqual([...keys, "msg_next"])
+})
 
 describe("applyGlobalEvent", () => {
   test("upserts project.updated in sorted position", () => {
@@ -236,7 +280,7 @@ describe("applyDirectoryEvent", () => {
     expect(store.sessionTotal).toBe(2)
   })
 
-  test("cleans session caches when archived", () => {
+  test("cleans session caches when archived even if pinned", () => {
     const message = userMessage("msg_1", "ses_1")
     const [store, setStore] = createStore(
       baseState({
@@ -255,6 +299,7 @@ describe("applyDirectoryEvent", () => {
 
     applyDirectoryEvent({
       event: { type: "session.updated", properties: { info: rootSession({ id: "ses_1", archived: 10 }) } },
+      preserve: ["ses_1"],
       store,
       setStore,
       push() {},
@@ -274,7 +319,7 @@ describe("applyDirectoryEvent", () => {
     expect(store.session_status.ses_1).toBeUndefined()
   })
 
-  test("cleans session caches when deleted and decrements only root totals", () => {
+  test("cleans pinned session caches when deleted and decrements only root totals", () => {
     const cases = [
       { info: rootSession({ id: "ses_1" }), expectedTotal: 1 },
       { info: rootSession({ id: "ses_2", parentID: "ses_1" }), expectedTotal: 2 },
@@ -303,6 +348,7 @@ describe("applyDirectoryEvent", () => {
 
       applyDirectoryEvent({
         event: { type: "session.deleted", properties: { info: item.info } },
+        preserve: [item.info.id],
         store,
         setStore,
         push() {},
@@ -379,6 +425,97 @@ describe("applyDirectoryEvent", () => {
     cleanupDroppedSessionCaches(store, setStore, store.session)
 
     expect(store.part.msg_1).toBeUndefined()
+  })
+
+  test.each(["session.created", "session.updated"])("%s retains pinned metadata and caches during trimming", (type) => {
+    const preserve = ["ses_y", "ses_z"]
+    const todos: string[] = []
+    const workflows: string[] = []
+    const [store, setStore] = createStore(
+      baseState({
+        limit: 1,
+        session: [
+          rootSession({ id: "ses_b" }),
+          rootSession({ id: "ses_y", parentID: "ses_missing" }),
+          rootSession({ id: "ses_z" }),
+        ],
+        message: { ses_b: [], ses_y: [], ses_z: [userMessage("msg_z", "ses_z")] },
+        part: { msg_z: [textPart("prt_z", "ses_z", "msg_z")] },
+        todo: { ses_z: [] },
+        workflow: { ses_z: workflow("ses_z") },
+        session_diff: { ses_z: [] },
+        permission: { ses_z: [] },
+        question: { ses_z: [] },
+        session_status: { ses_z: { type: "busy" } },
+      }),
+    )
+
+    applyDirectoryEvent({
+      event: { type, properties: { info: rootSession({ id: "ses_a" }) } },
+      store,
+      setStore,
+      preserve,
+      directory: "/tmp",
+      push() {},
+      loadLsp() {},
+      setSessionTodo(id) {
+        todos.push(id)
+      },
+      setSessionWorkflow(id) {
+        workflows.push(id)
+      },
+    })
+
+    expect(store.session.map((item) => item.id)).toEqual(["ses_a", "ses_y", "ses_z"])
+    expect(store.message.ses_b).toBeUndefined()
+    expect(store.message.ses_y).toEqual([])
+    expect(store.message.ses_z).toEqual([userMessage("msg_z", "ses_z")])
+    expect(store.part.msg_z).toEqual([textPart("prt_z", "ses_z", "msg_z")])
+    expect(store.todo.ses_z).toEqual([])
+    expect(store.workflow.ses_z).toEqual(workflow("ses_z"))
+    expect(store.session_diff.ses_z).toEqual([])
+    expect(store.permission.ses_z).toEqual([])
+    expect(store.question.ses_z).toEqual([])
+    expect(store.session_status.ses_z).toEqual({ type: "busy" })
+    expect(todos).toEqual(["ses_b"])
+    expect(workflows).toEqual(["ses_b"])
+  })
+
+  test.each(["session.created", "session.updated"])("%s retains newly received pinned metadata", (type) => {
+    const [store, setStore] = createStore(baseState({ limit: 0 }))
+    applyDirectoryEvent({
+      event: { type, properties: { info: rootSession({ id: "ses_z" }) } },
+      store,
+      setStore,
+      preserve: ["ses_z"],
+      directory: "/tmp",
+      push() {},
+      loadLsp() {},
+    })
+
+    expect(store.session.map((item) => item.id)).toEqual(["ses_z"])
+  })
+
+  test("cleanupDroppedSessionCaches protects pinned caches before metadata has loaded", () => {
+    const [store, setStore] = createStore(
+      baseState({
+        message: { ses_keep: [] },
+        part: {
+          msg_keep: [textPart("prt_keep", "ses_keep", "msg_keep")],
+          msg_drop: [textPart("prt_drop", "ses_drop", "msg_drop")],
+        },
+      }),
+    )
+
+    cleanupDroppedSessionCaches(store, setStore, [], undefined, undefined, ["ses_keep"])
+
+    expect(store.message.ses_keep).toEqual([])
+    expect(store.part.msg_keep).toBeDefined()
+    expect(store.part.msg_drop).toBeUndefined()
+
+    cleanupDroppedSessionCaches(store, setStore, [])
+    expect(store.message.ses_keep).toBeUndefined()
+    expect(store.part.msg_keep).toBeUndefined()
   })
 
   test("upserts and removes messages while clearing orphaned parts", () => {

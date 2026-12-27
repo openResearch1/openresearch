@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, on } from "solid-js"
+import { For, Show, createEffect, createMemo, on, onCleanup } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createMediaQuery } from "@solid-primitives/media"
 import { useParams } from "@solidjs/router"
@@ -17,6 +17,7 @@ import { DialogSelectRemoteTerminal } from "@/components/dialog-select-remote-te
 import { useCommand } from "@/context/command"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { useTerminal, type LocalPTY } from "@/context/terminal"
 import { terminalTabLabel } from "@/pages/session/terminal-label"
 import { createPresence, createSizing, focusTerminalById } from "@/pages/session/helpers"
@@ -24,6 +25,8 @@ import { getTerminalHandoff, setTerminalHandoff } from "@/pages/session/handoff"
 
 export function TerminalPanel() {
   const params = useParams()
+  const active = useSessionActive()
+  const scope = useSessionScope()
   const layout = useLayout()
   const terminal = useTerminal()
   const language = useLanguage()
@@ -31,16 +34,36 @@ export function TerminalPanel() {
   const dialog = useDialog()
 
   const isDesktop = createMediaQuery("(min-width: 768px)")
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => `${params.dir}${scope() ? "/" + scope() : ""}`)
   const view = createMemo(() => layout.view(sessionKey))
 
   const opened = createMemo(() => view().terminal.opened())
-  const open = createMemo(() => isDesktop() && opened())
+  const open = createMemo(() => active() && isDesktop() && opened())
   const panel = createPresence(open)
   const size = createSizing()
   const height = createMemo(() => layout.terminal.height())
   const close = () => view().terminal.close()
   let root: HTMLDivElement | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
+
+  const focus = (id: string) => {
+    if (timer !== undefined) clearTimeout(timer)
+    timer = undefined
+    if (disposed || !open() || !panel.open()) return
+    timer = setTimeout(() => {
+      timer = undefined
+      if (disposed || !open() || !panel.open() || !root?.isConnected || terminal.active() !== id) return
+      if (!root.contains(document.getElementById(`terminal-wrapper-${id}`))) return
+      if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
+      focusTerminalById(id)
+    }, 0)
+  }
+
+  onCleanup(() => {
+    disposed = true
+    if (timer !== undefined) clearTimeout(timer)
+  })
 
   const [store, setStore] = createStore({
     autoCreated: false,
@@ -48,6 +71,7 @@ export function TerminalPanel() {
   })
 
   createEffect(() => {
+    if (!active()) return
     if (!opened()) {
       setStore("autoCreated", false)
       return
@@ -63,27 +87,23 @@ export function TerminalPanel() {
       () => terminal.all().length,
       (count, prevCount) => {
         if (prevCount === undefined || prevCount <= 0 || count !== 0) return
-        if (!opened()) return
+        if (!active() || !opened()) return
         close()
       },
     ),
   )
 
-  createEffect(
-    on(
-      () => terminal.active(),
-      (activeId) => {
-        if (!activeId || !panel.open()) return
-        if (document.activeElement instanceof HTMLElement) {
-          document.activeElement.blur()
-        }
-        setTimeout(() => focusTerminalById(activeId), 0)
-      },
-    ),
-  )
+  createEffect(() => {
+    const id = terminal.active()
+    if (open() && panel.open() && id) focus(id)
+    onCleanup(() => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = undefined
+    })
+  })
 
   createEffect(() => {
-    if (panel.open()) return
+    if (open() && panel.open()) return
     const active = document.activeElement
     if (!(active instanceof HTMLElement)) return
     if (!root?.contains(active)) return
@@ -141,9 +161,7 @@ export function TerminalPanel() {
 
     const activeId = terminal.active()
     if (!activeId) return
-    setTimeout(() => {
-      focusTerminalById(activeId)
-    }, 0)
+    focus(activeId)
   }
 
   return (
@@ -234,7 +252,9 @@ export function TerminalPanel() {
                           icon="server"
                           variant="ghost"
                           iconSize="large"
-                          onClick={() => dialog.show(() => <DialogSelectRemoteTerminal onSelect={terminal.newRemote} />)}
+                          onClick={() =>
+                            dialog.show(() => <DialogSelectRemoteTerminal onSelect={terminal.newRemote} />)
+                          }
                           aria-label={language.t("command.terminal.remote")}
                         />
                       </Tooltip>
@@ -255,7 +275,8 @@ export function TerminalPanel() {
                   </Tabs.List>
                 </Tabs>
                 <div class="flex-1 min-h-0 relative">
-                  <Show when={terminal.active()} keyed>
+                  {/* Disconnect immediately rather than waiting for the panel's exit animation. */}
+                  <Show when={open() && terminal.active()} keyed>
                     {(id) => (
                       <Show when={byId().get(id)}>
                         {(pty) => (

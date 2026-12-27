@@ -8,6 +8,7 @@ import { useLanguage } from "@/context/language"
 import { usePlatform } from "@/context/platform"
 import { useSDK } from "@/context/sdk"
 import { useServer } from "@/context/server"
+import { useSessionActive } from "@/context/session-view"
 import { monoFontFamily, useSettings } from "@/context/settings"
 import type { LocalPTY } from "@/context/terminal"
 import { disposeIfDisposable, getHoveredLinkText, setOptionIfSupported } from "@/utils/runtime-adapters"
@@ -27,11 +28,10 @@ let shared: Promise<typeof import("ghostty-web")> | undefined
 
 const loadGhostty = () => {
   if (shared) return shared
-  shared = import("ghostty-web")
-    .catch((err) => {
-      shared = undefined
-      throw err
-    })
+  shared = import("ghostty-web").catch((err) => {
+    shared = undefined
+    throw err
+  })
   return shared
 }
 
@@ -155,6 +155,7 @@ export const Terminal = (props: TerminalProps) => {
   const theme = useTheme()
   const language = useLanguage()
   const server = useServer()
+  const active = useSessionActive()
   let container!: HTMLDivElement
   const [local, others] = splitProps(props, [
     "pty",
@@ -185,6 +186,7 @@ export const Terminal = (props: TerminalProps) => {
   let handleResize: () => void
   let fitFrame: number | undefined
   let sizeTimer: ReturnType<typeof setTimeout> | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
   let pendingSize: { cols: number; rows: number } | undefined
   let lastSize: { cols: number; rows: number } | undefined
   let disposed = false
@@ -193,6 +195,7 @@ export const Terminal = (props: TerminalProps) => {
     typeof local.pty.cursor === "number" && Number.isSafeInteger(local.pty.cursor) ? local.pty.cursor : undefined
   let cursor = start ?? 0
   let output: ReturnType<typeof terminalWriter> | undefined
+  const live = () => !disposed && active() && container?.isConnected
 
   const cleanup = () => {
     if (!cleanups.length) return
@@ -241,19 +244,19 @@ export const Terminal = (props: TerminalProps) => {
   const terminalColors = createMemo(getTerminalColors)
 
   const scheduleFit = () => {
-    if (disposed) return
+    if (!live()) return
     if (!fitAddon) return
     if (fitFrame !== undefined) return
 
     fitFrame = requestAnimationFrame(() => {
       fitFrame = undefined
-      if (disposed) return
+      if (!live()) return
       fitAddon.fit()
     })
   }
 
   const scheduleSize = (cols: number, rows: number) => {
-    if (disposed) return
+    if (!live()) return
     if (lastSize?.cols === cols && lastSize?.rows === rows) return
 
     pendingSize = { cols, rows }
@@ -270,7 +273,7 @@ export const Terminal = (props: TerminalProps) => {
       const next = pendingSize
       if (!next) return
       pendingSize = undefined
-      if (disposed) return
+      if (!live()) return
       if (lastSize?.cols === next.cols && lastSize?.rows === next.rows) return
       lastSize = next
       void pushSize(next.cols, next.rows)
@@ -301,12 +304,18 @@ export const Terminal = (props: TerminalProps) => {
 
   const focusTerminal = () => {
     const t = term
-    if (!t) return
+    if (!t || !live() || container.closest("[inert]")) return
     t.focus()
     t.textarea?.focus()
-    setTimeout(() => t.textarea?.focus(), 0)
+    if (timer !== undefined) clearTimeout(timer)
+    timer = setTimeout(() => {
+      timer = undefined
+      if (!live() || container.closest("[inert]")) return
+      t.textarea?.focus()
+    }, 0)
   }
   const handlePointerDown = () => {
+    if (!live() || container.closest("[inert]")) return
     const activeElement = document.activeElement
     if (activeElement instanceof HTMLElement && activeElement !== container && !container.contains(activeElement)) {
       activeElement.blur()
@@ -332,10 +341,11 @@ export const Terminal = (props: TerminalProps) => {
 
   onMount(() => {
     const run = async () => {
+      if (!live()) return
       const mod = await loadGhostty()
-      if (disposed) return
+      if (!live()) return
       const g = await mod.Ghostty.load()
-      if (disposed) return
+      if (!live()) return
 
       const t = new mod.Terminal({
         cursorBlink: true,
@@ -351,7 +361,7 @@ export const Terminal = (props: TerminalProps) => {
         ghostty: g,
       })
       cleanups.push(() => t.dispose())
-      if (disposed) {
+      if (!live()) {
         cleanup()
         return
       }
@@ -401,10 +411,12 @@ export const Terminal = (props: TerminalProps) => {
       })
       cleanups.push(() => disposeIfDisposable(onResize))
       const onData = t.onData((data) => {
+        if (!live()) return
         if (ws?.readyState === WebSocket.OPEN) ws.send(data)
       })
       cleanups.push(() => disposeIfDisposable(onData))
       const onKey = t.onKey((key) => {
+        if (!live()) return
         if (key.key == "Enter") {
           local.onSubmit?.()
         }
@@ -430,6 +442,7 @@ export const Terminal = (props: TerminalProps) => {
 
       if (restore && restoreSize) {
         await write(restore)
+        if (!live()) return
         fit.fit()
         scheduleSize(t.cols, t.rows)
         if (scrollY !== undefined) t.scrollToLine(scrollY)
@@ -439,6 +452,7 @@ export const Terminal = (props: TerminalProps) => {
         scheduleSize(t.cols, t.rows)
         if (restore) {
           await write(restore)
+          if (!live()) return
           if (scrollY !== undefined) t.scrollToLine(scrollY)
         }
         startResize()
@@ -463,15 +477,15 @@ export const Terminal = (props: TerminalProps) => {
       ws = socket
 
       const handleOpen = () => {
+        if (!live() || closing) return
         local.onConnect?.()
         scheduleSize(t.cols, t.rows)
       }
       socket.addEventListener("open", handleOpen)
-      if (socket.readyState === WebSocket.OPEN) handleOpen()
 
       const decoder = new TextDecoder()
       const handleMessage = (event: MessageEvent) => {
-        if (disposed) return
+        if (!live()) return
         if (closing) return
         if (event.data instanceof ArrayBuffer) {
           const bytes = new Uint8Array(event.data)
@@ -497,7 +511,7 @@ export const Terminal = (props: TerminalProps) => {
       socket.addEventListener("message", handleMessage)
 
       const handleError = (error: Event) => {
-        if (disposed) return
+        if (!live()) return
         if (closing) return
         if (once.value) return
         once.value = true
@@ -507,7 +521,7 @@ export const Terminal = (props: TerminalProps) => {
       socket.addEventListener("error", handleError)
 
       const handleClose = (event: CloseEvent) => {
-        if (disposed) return
+        if (!live()) return
         if (closing) return
         // Normal closure (code 1000) means PTY process exited - server event handles cleanup
         // For other codes (network issues, server restart), trigger error handler
@@ -527,10 +541,11 @@ export const Terminal = (props: TerminalProps) => {
         socket.removeEventListener("close", handleClose)
         if (socket.readyState !== WebSocket.CLOSED && socket.readyState !== WebSocket.CLOSING) socket.close(1000)
       })
+      if (socket.readyState === WebSocket.OPEN) handleOpen()
     }
 
     void run().catch((err) => {
-      if (disposed) return
+      if (!live()) return
       showToast({
         variant: "error",
         title: language.t("terminal.connectionLost.title"),
@@ -544,6 +559,7 @@ export const Terminal = (props: TerminalProps) => {
     disposed = true
     if (fitFrame !== undefined) cancelAnimationFrame(fitFrame)
     if (sizeTimer !== undefined) clearTimeout(sizeTimer)
+    if (timer !== undefined) clearTimeout(timer)
     if (ws && ws.readyState !== WebSocket.CLOSED && ws.readyState !== WebSocket.CLOSING) ws.close(1000)
 
     const finalize = () => {

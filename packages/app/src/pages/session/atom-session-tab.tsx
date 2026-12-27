@@ -1,7 +1,8 @@
 import { Show, For, createMemo, createEffect, createSignal, onCleanup, onMount } from "solid-js"
-import { useParams } from "@solidjs/router"
+import { useNavigate, useParams } from "@solidjs/router"
 import { useFile } from "@/context/file"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive } from "@/context/session-view"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { Dialog } from "@opencode-ai/ui/dialog"
 import { TextField } from "@opencode-ai/ui/text-field"
@@ -28,6 +29,8 @@ export function AtomSessionTab(props: {
   const data = useData()
   const params = useParams()
   const sdk = useSDK()
+  const active = useSessionActive()
+  const navigate = useNavigate()
 
   const returnSessionId = createMemo(() => {
     // Direct return: saved when navigating from a specific session to this atom session
@@ -41,21 +44,23 @@ export function AtomSessionTab(props: {
   const [creating, setCreating] = createSignal(false)
 
   const handleReturn = () => {
+    if (!active()) return
     const sessionId = returnSessionId()
     if (sessionId) {
       data.navigateToSession?.(sessionId)
       return
     }
     if (window.history.length > 1) {
-      window.history.back()
+      navigate(-1)
       return
     }
-
   }
 
   const navigateToExpSession = async (expId: string) => {
+    if (!active()) return
     try {
       const res = await sdk.client.research.experiment.session.create({ expId })
+      if (!active()) return
       const sessionId = res.data?.session_id
       if (sessionId) {
         data.navigateToSession?.(sessionId)
@@ -71,7 +76,7 @@ export function AtomSessionTab(props: {
     expectedHeadSha: string,
     codePath: string,
   ) => {
-    if (creating()) return
+    if (!active() || creating()) return
     setCreating(true)
     try {
       const res = await sdk.client.research.experiment.create({
@@ -81,6 +86,7 @@ export function AtomSessionTab(props: {
         expectedHeadSha,
         codePath,
       })
+      if (!active()) return
       dialog.close()
       props.onRefresh?.()
       const expId = res.data?.exp_id
@@ -95,21 +101,27 @@ export function AtomSessionTab(props: {
   }
 
   const handleCreateExperiment = () => {
-    dialog.show(() => (
-      <DialogCreateExperiment
-        creating={creating()}
-        onSubmit={(expName, baselineBranch, expectedHeadSha, codePath) =>
-          doCreateExperiment(expName, baselineBranch, expectedHeadSha, codePath)
-        }
-      />
-    ))
+    if (!active()) return
+    dialog.show(() => {
+      createEffect(() => {
+        if (!active()) dialog.close()
+      })
+      return (
+        <DialogCreateExperiment
+          creating={creating()}
+          onSubmit={(expName, baselineBranch, expectedHeadSha, codePath) =>
+            doCreateExperiment(expName, baselineBranch, expectedHeadSha, codePath)
+          }
+        />
+      )
+    })
   }
 
   const [updatingStatus, setUpdatingStatus] = createSignal(false)
   const [updatingLock, setUpdatingLock] = createSignal(false)
 
   const handleUpdateLock = async (locked: boolean) => {
-    if (updatingLock()) return
+    if (!active() || updatingLock()) return
     setUpdatingLock(true)
     try {
       await sdk.client.research.atom.lock({
@@ -126,7 +138,7 @@ export function AtomSessionTab(props: {
   }
 
   const handleUpdateEvidenceStatus = async (status: "in_progress" | "proven" | "disproven") => {
-    if (props.atom.locked || updatingStatus()) return
+    if (!active() || props.atom.locked || updatingStatus()) return
     setUpdatingStatus(true)
     try {
       await sdk.client.research.atom.update({
@@ -145,7 +157,7 @@ export function AtomSessionTab(props: {
   const [deleting, setDeleting] = createSignal<string | null>(null)
 
   const handleDeleteExperiment = async (expId: string) => {
-    if (deleting()) return
+    if (!active() || deleting()) return
     setDeleting(expId)
     try {
       await sdk.client.research.experiment.delete({ expId })
@@ -189,23 +201,15 @@ export function AtomSessionTab(props: {
 
   // Load file when path changes
   createEffect(() => {
+    if (!active()) return
     const path = filePath()
     if (!path) return
-
-    let isMounted = true
-
-    // Only load if mounted
-    if (isMounted) {
-      file.load(path).catch(console.error)
-    }
-
-    onCleanup(() => {
-      isMounted = false
-    })
+    file.load(path).catch(console.error)
   })
 
   // Listen for file changes and reload content
   createEffect(() => {
+    if (!active()) return
     const currentFilePath = filePath()
     if (!currentFilePath) return
 
@@ -213,7 +217,7 @@ export function AtomSessionTab(props: {
 
     const unsub = sdk.event.on("file.watcher.updated" as any, (event: { file: string; event: string }) => {
       // Check if component is still mounted
-      if (!isMounted) return
+      if (!active() || !isMounted) return
 
       // Check if the event file matches our current file path
       // The event.file might be absolute while currentFilePath might be relative, or vice versa
@@ -519,6 +523,7 @@ function DialogCreateExperiment(props: {
   onSubmit: (expName: string, baselineBranch: string, expectedHeadSha: string, codePath: string) => void
 }) {
   const sdk = useSDK()
+  const active = useSessionActive()
   const [expName, setExpName] = createSignal("")
   const [selectedBranch, setSelectedBranch] = createSignal<BranchOption | null>(null)
   const [codePath, setCodePath] = createSignal("")
@@ -529,6 +534,7 @@ function DialogCreateExperiment(props: {
   onMount(async () => {
     try {
       const res = await sdk.client.research.codePaths()
+      if (!active()) return
       if (res.data) setCodePaths(res.data)
     } catch (err) {
       console.error("[DialogCreateExperiment] failed to load code paths", err)
@@ -537,6 +543,7 @@ function DialogCreateExperiment(props: {
 
   // Fetch branches when codePath changes
   createEffect(() => {
+    if (!active()) return
     const cp = codePath()
     if (!cp.trim()) {
       setBranches([])
@@ -545,23 +552,30 @@ function DialogCreateExperiment(props: {
     }
     setLoadingBranches(true)
     setSelectedBranch(null)
+    let cancelled = false
+    onCleanup(() => (cancelled = true))
     sdk.client.research
       .branches({ codePath: cp })
       .then((res) => {
+        if (cancelled || !active()) return
         if (res.data) {
           setBranches(res.data)
           setSelectedBranch(res.data.find((branch) => branch.default) ?? null)
         }
       })
       .catch((err) => {
+        if (cancelled || !active()) return
         console.error("[DialogCreateExperiment] failed to load branches", err)
         setBranches([])
       })
-      .finally(() => setLoadingBranches(false))
+      .finally(() => {
+        if (!cancelled && active()) setLoadingBranches(false)
+      })
   })
 
   const handleSubmit = (e: SubmitEvent) => {
     e.preventDefault()
+    if (!active()) return
     const branch = selectedBranch()
     if (!expName().trim() || !codePath().trim() || !branch) return
     props.onSubmit(expName().trim(), branch.branch, branch.headSha, codePath().trim())

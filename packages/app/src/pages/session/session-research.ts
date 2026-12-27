@@ -59,9 +59,9 @@ export function useSessionResearch(sessionID: Accessor<string | undefined>) {
     const cached = projects.get(projectKey)
     if (cached) return cached
     const request = sdk.client.research.project
-      .get({ projectId: id })
+      .get({ projectId: id }, { throwOnError: false })
       .then((result) => {
-        if (result.error && result.response.status !== 404) throw result.error
+        if (result.error && result.response?.status !== 404) throw result.error
         return result.data ?? null
       })
       .catch((error) => {
@@ -121,7 +121,7 @@ export function useSessionResearch(sessionID: Accessor<string | undefined>) {
 
   createEffect(
     on(
-      [() => sdk.directory, sessionID, () => sync.project?.id] as const,
+      [() => sdk.directory, sessionID, createMemo(() => sync.project?.id)] as const,
       ([directory, id, projectID]) => void hydrate(directory, id, projectID),
     ),
   )

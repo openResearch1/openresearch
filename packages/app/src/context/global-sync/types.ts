@@ -20,6 +20,7 @@ import type {
 } from "@opencode-ai/sdk/v2/client"
 import type { Accessor } from "solid-js"
 import type { SetStoreFunction, Store } from "solid-js/store"
+import type { Outgoing } from "./outbox"
 
 export type ProjectMeta = {
   name?: string
@@ -44,9 +45,11 @@ export type State = {
   path: Path
   session: Session[]
   sessionTotal: number
+  sessionMore?: boolean
   session_status: {
     [sessionID: string]: SessionStatus
   }
+  outbox: Record<string, Outgoing[]>
   session_diff: {
     [sessionID: string]: FileDiff[]
   }

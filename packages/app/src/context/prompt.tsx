@@ -1,8 +1,9 @@
 import { createStore, type SetStoreFunction } from "solid-js/store"
 import { createSimpleContext } from "@opencode-ai/ui/context"
-import { batch, createMemo, createRoot, onCleanup } from "solid-js"
+import { batch, createMemo, createRoot, getOwner, onCleanup, runWithOwner } from "solid-js"
 import { useParams } from "@solidjs/router"
 import type { FileSelection } from "@/context/file"
+import { useSessionScope } from "@/context/session-view"
 import { Persist, persisted } from "@/utils/persist"
 import { checksum } from "@opencode-ai/util/encode"
 
@@ -240,6 +241,7 @@ const WORKSPACE_KEY = "__workspace__"
 const MAX_PROMPT_SESSIONS = 20
 
 type PromptSession = ReturnType<typeof createPromptSession>
+const providers = new Set<(dir: string, id: string | undefined) => PromptSession | undefined>()
 
 type PromptCacheEntry = {
   value: PromptSession
@@ -270,11 +272,11 @@ function createPromptSession(dir: string, id: string | undefined) {
 
   return {
     ready,
-    current: createMemo(() => store.prompt),
-    cursor: createMemo(() => store.cursor),
-    dirty: createMemo(() => !isPromptEqual(store.prompt, DEFAULT_PROMPT)),
+    current: () => store.prompt,
+    cursor: () => store.cursor,
+    dirty: () => !isPromptEqual(store.prompt, DEFAULT_PROMPT),
     context: {
-      items: createMemo(() => store.context.items),
+      items: () => store.context.items,
       add(item: ContextItem) {
         const key = contextItemKey(item)
         if (store.context.items.find((x) => x.key === key)) return
@@ -317,7 +319,9 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
   name: "Prompt",
   gate: false,
   init: () => {
+    const owner = getOwner()
     const params = useParams()
+    const scope = useSessionScope()
     const cache = new Map<string, PromptCacheEntry>()
 
     const disposeAll = () => {
@@ -358,9 +362,23 @@ export const { use: usePrompt, provider: PromptProvider } = createSimpleContext(
       return entry.value
     }
 
-    const session = createMemo(() => load(params.dir!, params.id))
+    const session = createMemo(() => load(params.dir!, scope()))
+    const current = (dir: string, id: string | undefined) =>
+      params.dir === dir && scope() === id ? session() : undefined
+    providers.add(current)
+    onCleanup(() => providers.delete(current))
 
     return {
+      // Explicit targets use the mounted provider after a route/provider replacement.
+      // Directories use the same encoded identity as router params and persistence.
+      capture(id?: string, dir?: string) {
+        if (id === undefined && dir === undefined) return session()
+        for (const find of providers) {
+          const value = find(dir ?? params.dir!, id ?? scope())
+          if (value) return value
+        }
+        return runWithOwner(owner, () => load(dir ?? params.dir!, id ?? scope()))!
+      },
       ready: () => session().ready(),
       current: () => session().current(),
       cursor: () => session().cursor(),

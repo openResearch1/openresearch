@@ -1,5 +1,5 @@
 import { useNavigate, useParams } from "@solidjs/router"
-import { createEffect, createMemo, createResource, For, Show, type Accessor, type JSX } from "solid-js"
+import { createEffect, createMemo, createResource, For, on, Show, type Accessor, type JSX } from "solid-js"
 import { createStore } from "solid-js/store"
 import { createSortable } from "@thisbeyond/solid-dnd"
 import { createMediaQuery } from "@solid-primitives/media"
@@ -17,10 +17,11 @@ import { type LocalProject } from "@/context/layout"
 import { useGlobalSync } from "@/context/global-sync"
 import { useGlobalSDK } from "@/context/global-sdk"
 import { useLanguage } from "@/context/language"
-import { NewSessionItem, SessionItem, SessionSkeleton } from "./sidebar-items"
-import { childMapByParent, sortedRootSessions } from "./helpers"
+import { NewSessionItem, SessionItem, SessionLoadError, SessionSkeleton } from "./sidebar-items"
+import { childMapByParent, sortedRootSessions, workspaceKey } from "./helpers"
 import { useCollabPeers } from "@/context/collab-peers"
 import { ResearchSessionTree } from "./sidebar-research-tree"
+import { expand, more, research } from "./sidebar-sessions"
 
 type InlineEditorComponent = (props: {
   id: string
@@ -34,6 +35,8 @@ type InlineEditorComponent = (props: {
 }) => JSX.Element
 
 export type WorkspaceSidebarContext = {
+  page?: Accessor<boolean>
+  query?: Accessor<string>
   currentDir: Accessor<string>
   sidebarExpanded: Accessor<boolean>
   sidebarHovering: Accessor<boolean>
@@ -149,6 +152,7 @@ const WorkspaceActions = (props: {
   setPendingRename: (value: boolean) => void
   sidebarHovering: Accessor<boolean>
   mobile?: boolean
+  page?: boolean
   nav: Accessor<HTMLElement | undefined>
   touch: Accessor<boolean>
   language: ReturnType<typeof useLanguage>
@@ -165,8 +169,8 @@ const WorkspaceActions = (props: {
   <div
     class="absolute right-1 top-1/2 -translate-y-1/2 flex items-center gap-0.5 transition-opacity"
     classList={{
-      "opacity-100 pointer-events-auto": props.menuOpen(),
-      "opacity-0 pointer-events-none": !props.menuOpen(),
+      "opacity-100 pointer-events-auto": props.menuOpen() || (props.page && props.touch()),
+      "opacity-0 pointer-events-none": !props.menuOpen() && !(props.page && props.touch()),
       "group-hover/workspace:opacity-100 group-hover/workspace:pointer-events-auto": true,
       "group-focus-within/workspace:opacity-100 group-focus-within/workspace:pointer-events-auto": true,
     }}
@@ -251,65 +255,106 @@ const WorkspaceActions = (props: {
 )
 
 const WorkspaceSessionList = (props: {
+  directory: string
   slug: Accessor<string>
   mobile?: boolean
   ctx: WorkspaceSidebarContext
   showNew: Accessor<boolean>
   loading: Accessor<boolean>
+  failed?: boolean
   sessions: Accessor<Session[]>
   children: Accessor<Map<string, string[]>>
   hasMore: Accessor<boolean>
   loadMore: () => Promise<void>
   language: ReturnType<typeof useLanguage>
-}): JSX.Element => (
-  <nav class="flex flex-col gap-1 px-3">
-    <Show when={props.showNew()}>
-      <NewSessionItem
-        slug={props.slug()}
-        mobile={props.mobile}
-        sidebarExpanded={props.ctx.sidebarExpanded}
-        clearHoverProjectSoon={props.ctx.clearHoverProjectSoon}
-        setHoverSession={props.ctx.setHoverSession}
-      />
-    </Show>
-    <Show when={props.loading()}>
-      <SessionSkeleton />
-    </Show>
-    <For each={props.sessions()}>
-      {(session) => (
-        <SessionItem
-          session={session}
+}): JSX.Element => {
+  const [state, setState] = createStore({ limit: 100 })
+  createEffect(
+    on(
+      () => [props.directory, props.ctx.query?.()],
+      () => setState("limit", 100),
+    ),
+  )
+  const sessions = createMemo(() => (props.ctx.page?.() ? props.sessions().slice(0, state.limit) : props.sessions()))
+  const hidden = createMemo(() => sessions().length < props.sessions().length)
+  return (
+    <nav class="flex flex-col gap-1 px-3">
+      <Show when={props.ctx.page?.()}>
+        <div class="flex items-center justify-between px-2 py-1">
+          <span class="text-11-regular text-text-weak uppercase tracking-wider">
+            {props.language.t("sidebar.research.conversations")}
+            {` (${props.sessions().length}${props.hasMore() ? "+" : ""})`}
+          </span>
+          <IconButton
+            icon="archive"
+            variant="ghost"
+            size="small"
+            onClick={() => props.ctx.showArchivedSessionsDialog(props.directory)}
+            aria-label={props.language.t("command.session.viewArchived")}
+          />
+        </div>
+      </Show>
+      <Show when={props.showNew()}>
+        <NewSessionItem
           slug={props.slug()}
           mobile={props.mobile}
-          children={props.children()}
           sidebarExpanded={props.ctx.sidebarExpanded}
-          sidebarHovering={props.ctx.sidebarHovering}
-          nav={props.ctx.nav}
-          hoverSession={props.ctx.hoverSession}
-          setHoverSession={props.ctx.setHoverSession}
           clearHoverProjectSoon={props.ctx.clearHoverProjectSoon}
-          prefetchSession={props.ctx.prefetchSession}
-          archiveSession={props.ctx.archiveSession}
+          setHoverSession={props.ctx.setHoverSession}
         />
-      )}
-    </For>
-    <Show when={props.hasMore()}>
-      <div class="relative w-full py-1">
-        <Button
-          variant="ghost"
-          class="flex w-full text-left justify-start text-14-regular text-text-weak pl-9 pr-10"
-          size="large"
-          onClick={(e: MouseEvent) => {
-            props.loadMore()
-            ;(e.currentTarget as HTMLButtonElement).blur()
-          }}
-        >
-          {props.language.t("common.loadMore")}
-        </Button>
-      </div>
-    </Show>
-  </nav>
-)
+      </Show>
+      <Show when={props.loading()}>
+        <SessionSkeleton />
+      </Show>
+      <For each={sessions()}>
+        {(session) => (
+          <SessionItem
+            session={session}
+            slug={props.slug()}
+            mobile={props.mobile}
+            popover={!props.ctx.page?.()}
+            children={props.children()}
+            sidebarExpanded={props.ctx.sidebarExpanded}
+            sidebarHovering={props.ctx.sidebarHovering}
+            nav={props.ctx.nav}
+            hoverSession={props.ctx.hoverSession}
+            setHoverSession={props.ctx.setHoverSession}
+            clearHoverProjectSoon={props.ctx.clearHoverProjectSoon}
+            prefetchSession={props.ctx.prefetchSession}
+            archiveSession={props.ctx.archiveSession}
+          />
+        )}
+      </For>
+      <Show when={props.ctx.page?.() && !props.failed && !props.loading() && props.sessions().length === 0}>
+        <div class="px-2 py-3 text-14-regular text-text-weak">
+          {props.language.t(props.ctx.query?.().trim() ? "project.sessions.noResults" : "project.sessions.empty")}
+        </div>
+      </Show>
+      <Show when={hidden() || props.hasMore()}>
+        <div class="relative w-full py-1">
+          <Button
+            variant="ghost"
+            class="flex w-full text-left justify-start text-14-regular text-text-weak pl-9 pr-10"
+            size="large"
+            disabled={!hidden() && props.loading()}
+            data-action="session-load-more"
+            data-source={hidden() ? "cache" : "server"}
+            onClick={(e: MouseEvent) => {
+              ;(e.currentTarget as HTMLButtonElement).blur()
+              if (hidden()) {
+                setState("limit", (limit) => limit + 100)
+                return
+              }
+              void props.loadMore()
+            }}
+          >
+            {props.language.t("common.loadMore")}
+          </Button>
+        </div>
+      </Show>
+    </nav>
+  )
+}
 
 export const SortableWorkspace = (props: {
   ctx: WorkspaceSidebarContext
@@ -327,36 +372,47 @@ export const SortableWorkspace = (props: {
   const [workspaceStore, setWorkspaceStore] = globalSync.child(props.directory, { bootstrap: false })
 
   const apiClient = createMemo(() => globalSDK.createClient({ directory: props.directory, throwOnError: false }))
-  const [researchProject] = createResource(
+  const [researchProject, { refetch }] = createResource(
     () => props.project.id,
-    async (projectId) => {
-      try {
-        const res = await apiClient().research.project.get({ projectId })
-        return (res as any).data ?? undefined
-      } catch {
-        return undefined
-      }
+    (projectId) => research(apiClient().research.project.get({ projectId }), true),
+  )
+  const researchProjectId = createMemo(() => researchProject()?.data?.research_project_id)
+
+  const [metadata, { refetch: reload }] = createResource(
+    () => (props.ctx.page?.() || !!researchProjectId()) && props.directory,
+    (directory) => {
+      const [store, set] = globalSync.child(directory, { bootstrap: false })
+      return expand({
+        load: () => globalSync.project.loadSessions(directory),
+        limit: () => store.limit,
+        set: (limit) => set("limit", limit),
+      })
     },
   )
-  const researchProjectId = createMemo(() => researchProject()?.research_project_id)
-
-  // For research projects, remove session limit so all sessions are loaded for the tree view
-  createEffect(() => {
-    if (researchProjectId()) {
-      setWorkspaceStore("limit", 10000)
-      globalSync.project.loadSessions(props.directory)
-    }
-  })
 
   const [menu, setMenu] = createStore({
     open: false,
     pendingRename: false,
+    expanded: undefined as boolean | undefined,
+    loading: false,
+    error: undefined as unknown,
   })
   const slug = createMemo(() => base64Encode(props.directory))
   const collabPeers = useCollabPeers(() => props.directory)
   const sessions = createMemo(() => {
     const peers = collabPeers()
     return sortedRootSessions(workspaceStore, props.sortNow()).filter((s) => !peers.has(s.id))
+  })
+  const filtered = createMemo(() => {
+    const query = props.ctx.query?.().trim().toLocaleLowerCase()
+    return query ? sessions().filter((session) => session.title.toLocaleLowerCase().includes(query)) : sessions()
+  })
+  const records = createMemo(() => {
+    const peers = collabPeers()
+    const directory = workspaceKey(props.directory)
+    return workspaceStore.session.filter(
+      (session) => workspaceKey(session.directory) === directory && !session.collabPeer && !peers.has(session.id),
+    )
   })
   const children = createMemo(() => childMapByParent(workspaceStore.session))
   const local = createMemo(() => props.directory === props.project.worktree)
@@ -366,24 +422,39 @@ export const SortableWorkspace = (props: {
     const name = branch ?? getFilename(props.directory)
     return props.ctx.workspaceName(props.directory, props.project.id, branch) ?? name
   })
-  const open = createMemo(() => props.ctx.workspaceExpanded(props.directory, local()))
+  const open = createMemo(() =>
+    props.ctx.page?.()
+      ? !!props.ctx.query?.().trim() || (menu.expanded ?? true)
+      : props.ctx.workspaceExpanded(props.directory, local()),
+  )
   const boot = createMemo(() => open() || active())
   const booted = createMemo((prev) => prev || workspaceStore.status === "complete", false)
-  const hasMore = createMemo(() => workspaceStore.sessionTotal > sessions().length)
+  const hasMore = createMemo(() => more(workspaceStore))
   const busy = createMemo(() => props.ctx.isBusy(props.directory))
   const wasBusy = createMemo((prev) => prev || busy(), false)
-  const loading = createMemo(() => open() && !booted() && sessions().length === 0 && !wasBusy())
+  const loading = createMemo(
+    () => metadata.loading || menu.loading || (open() && !booted() && sessions().length === 0 && !wasBusy()),
+  )
   const touch = createMediaQuery("(hover: none)")
   const showNew = createMemo(() => !loading() && (touch() || sessions().length === 0 || (active() && !params.id)))
-  const loadMore = async () => {
-    setWorkspaceStore("limit", (limit) => (limit ?? 0) + 5)
-    await globalSync.project.loadSessions(props.directory)
+  const loadMore = async (step = props.ctx.page?.() ? 50 : 5) => {
+    if (loading()) return
+    setMenu({ loading: true, error: undefined })
+    await expand({
+      load: () => globalSync.project.loadSessions(props.directory),
+      limit: () => workspaceStore.limit,
+      set: (limit) => setWorkspaceStore("limit", limit),
+      step,
+    })
+      .catch((error: unknown) => setMenu("error", error))
+      .finally(() => setMenu("loading", false))
   }
 
   const workspaceEditActive = createMemo(() => props.ctx.editorOpen(`workspace:${props.directory}`))
 
   const openWrapper = (value: boolean) => {
-    props.ctx.setWorkspaceExpanded(props.directory, value)
+    if (props.ctx.page?.()) setMenu("expanded", value)
+    if (!props.ctx.page?.()) props.ctx.setWorkspaceExpanded(props.directory, value)
     if (value) return
     if (props.ctx.editorOpen(`workspace:${props.directory}`)) props.ctx.closeEditor()
   }
@@ -415,7 +486,7 @@ export const SortableWorkspace = (props: {
                 fallback={
                   <Collapsible.Trigger
                     class={`flex items-center justify-between w-full pl-2 py-1.5 rounded-md hover:bg-surface-raised-base-hover transition-[padding] duration-200 ${
-                      menu.open ? "pr-16" : "pr-2"
+                      menu.open || (props.ctx.page?.() && touch()) ? "pr-16" : "pr-2"
                     } group-hover/workspace:pr-16 group-focus-within/workspace:pr-16`}
                     data-action="workspace-toggle"
                     data-workspace={base64Encode(props.directory)}
@@ -439,7 +510,7 @@ export const SortableWorkspace = (props: {
               >
                 <div
                   class={`flex items-center justify-between w-full pl-2 py-1.5 rounded-md transition-[padding] duration-200 ${
-                    menu.open ? "pr-16" : "pr-2"
+                    menu.open || (props.ctx.page?.() && touch()) ? "pr-16" : "pr-2"
                   } group-hover/workspace:pr-16 group-focus-within/workspace:pr-16`}
                 >
                   <WorkspaceHeader
@@ -468,6 +539,7 @@ export const SortableWorkspace = (props: {
                 setPendingRename={(value) => setMenu("pendingRename", value)}
                 sidebarHovering={props.ctx.sidebarHovering}
                 mobile={props.mobile}
+                page={props.ctx.page?.()}
                 nav={props.ctx.nav}
                 touch={touch}
                 language={language}
@@ -486,38 +558,56 @@ export const SortableWorkspace = (props: {
         </div>
 
         <Collapsible.Content>
-          <Show
-            when={researchProjectId()}
-            fallback={
-              <WorkspaceSessionList
-                slug={slug}
-                mobile={props.mobile}
-                ctx={props.ctx}
-                showNew={showNew}
-                loading={loading}
-                sessions={sessions}
-                children={children}
-                hasMore={hasMore}
-                loadMore={loadMore}
-                language={language}
-              />
-            }
-          >
-            {(rpId) => (
-              <ResearchSessionTree
-                slug={slug}
-                mobile={props.mobile}
-                ctx={props.ctx}
-                showNew={showNew}
-                loading={loading}
-                sessions={sessions}
-                children={children}
-                hasMore={hasMore}
-                loadMore={loadMore}
-                researchProjectId={rpId()}
-                directory={props.directory}
-              />
-            )}
+          <Show when={metadata.error}>
+            {(error) => <SessionLoadError error={error()} retry={reload} loading={metadata.loading} />}
+          </Show>
+          <Show when={menu.error}>
+            {(error) => <SessionLoadError error={error()} retry={() => loadMore(0)} loading={menu.loading} />}
+          </Show>
+          <Show when={researchProject.loading}>
+            <SessionSkeleton />
+          </Show>
+          <Show when={researchProject()?.error}>
+            {(error) => <SessionLoadError error={error()} retry={refetch} loading={researchProject.loading} />}
+          </Show>
+          <Show when={!researchProject.loading && !researchProject()?.error}>
+            <Show
+              when={researchProjectId()}
+              fallback={
+                <WorkspaceSessionList
+                  directory={props.directory}
+                  slug={slug}
+                  mobile={props.mobile || (!!props.ctx.page?.() && touch())}
+                  ctx={props.ctx}
+                  showNew={showNew}
+                  loading={loading}
+                  failed={!!metadata.error || !!menu.error}
+                  sessions={filtered}
+                  children={children}
+                  hasMore={hasMore}
+                  loadMore={loadMore}
+                  language={language}
+                />
+              }
+            >
+              {(rpId) => (
+                <ResearchSessionTree
+                  slug={slug}
+                  mobile={props.mobile || (!!props.ctx.page?.() && touch())}
+                  ctx={props.ctx}
+                  showNew={showNew}
+                  loading={loading}
+                  failed={!!metadata.error || !!menu.error}
+                  sessions={sessions}
+                  records={records}
+                  children={children}
+                  hasMore={hasMore}
+                  loadMore={loadMore}
+                  researchProjectId={rpId()}
+                  directory={props.directory}
+                />
+              )}
+            </Show>
           </Show>
         </Collapsible.Content>
       </Collapsible>
@@ -536,31 +626,30 @@ export const LocalWorkspace = (props: {
   const language = useLanguage()
 
   const apiClient = createMemo(() => globalSDK.createClient({ directory: props.project.worktree, throwOnError: false }))
-  const [researchProject] = createResource(
+  const [researchProject, { refetch }] = createResource(
     () => props.project.id,
-    async (projectId) => {
-      try {
-        const res = await apiClient().research.project.get({ projectId })
-        return (res as any).data ?? undefined
-      } catch {
-        return undefined
-      }
-    },
+    (projectId) => research(apiClient().research.project.get({ projectId }), true),
   )
-  const researchProjectId = createMemo(() => researchProject()?.research_project_id)
+  const researchProjectId = createMemo(() => researchProject()?.data?.research_project_id)
 
   const workspace = createMemo(() => {
     const [store, setStore] = globalSync.child(props.project.worktree)
     return { store, setStore }
   })
 
-  // For research projects, remove session limit so all sessions are loaded for the tree view
-  createEffect(() => {
-    if (researchProjectId()) {
-      workspace().setStore("limit", 10000)
-      globalSync.project.loadSessions(props.project.worktree)
-    }
-  })
+  const [metadata, { refetch: reload }] = createResource(
+    () => (props.ctx.page?.() || !!researchProjectId()) && props.project.worktree,
+    (directory) => {
+      const [store, set] = globalSync.child(directory, { bootstrap: false })
+      return expand({
+        load: () => globalSync.project.loadSessions(directory),
+        limit: () => store.limit,
+        set: (limit) => set("limit", limit),
+      })
+    },
+  )
+  const [state, setState] = createStore({ loading: false, error: undefined as unknown })
+  const touch = createMediaQuery("(hover: none)")
 
   const slug = createMemo(() => base64Encode(props.project.worktree))
   const collabPeers2 = useCollabPeers(() => props.project.worktree)
@@ -568,80 +657,95 @@ export const LocalWorkspace = (props: {
     const peers = collabPeers2()
     return sortedRootSessions(workspace().store, props.sortNow()).filter((s) => !peers.has(s.id))
   })
+  const filtered = createMemo(() => {
+    const query = props.ctx.query?.().trim().toLocaleLowerCase()
+    return query ? sessions().filter((session) => session.title.toLocaleLowerCase().includes(query)) : sessions()
+  })
+  const records = createMemo(() => {
+    const peers = collabPeers2()
+    const directory = workspaceKey(props.project.worktree)
+    return workspace().store.session.filter(
+      (session) => workspaceKey(session.directory) === directory && !session.collabPeer && !peers.has(session.id),
+    )
+  })
   const children = createMemo(() => childMapByParent(workspace().store.session))
   const booted = createMemo((prev) => prev || workspace().store.status === "complete", false)
-  const loading = createMemo(() => !booted() && sessions().length === 0)
-  const hasMore = createMemo(() => workspace().store.sessionTotal > sessions().length)
-  const loadMore = async () => {
-    workspace().setStore("limit", (limit) => (limit ?? 0) + 5)
-    await globalSync.project.loadSessions(props.project.worktree)
+  const loading = createMemo(() => metadata.loading || state.loading || (!booted() && sessions().length === 0))
+  const hasMore = createMemo(() => more(workspace().store))
+  const loadMore = async (step = props.ctx.page?.() ? 50 : 5) => {
+    if (loading()) return
+    setState({ loading: true, error: undefined })
+    const directory = props.project.worktree
+    const current = workspace()
+    await expand({
+      load: () => globalSync.project.loadSessions(directory),
+      limit: () => current.store.limit,
+      set: (limit) => current.setStore("limit", limit),
+      step,
+    })
+      .catch((error: unknown) => setState("error", error))
+      .finally(() => setState("loading", false))
   }
 
   const showNew = createMemo(() => !loading() && sessions().length === 0)
 
   return (
     <div
-      ref={(el) => props.ctx.setScrollContainerRef(el, props.mobile)}
+      ref={(el) => {
+        if (!props.ctx.page?.()) props.ctx.setScrollContainerRef(el, props.mobile)
+      }}
       class="size-full flex flex-col py-2 overflow-y-auto no-scrollbar [overflow-anchor:none]"
     >
-      <Show
-        when={researchProjectId()}
-        fallback={
-          <nav class="flex flex-col gap-1 px-3">
-            <Show when={loading()}>
-              <SessionSkeleton />
-            </Show>
-            <For each={sessions()}>
-              {(session) => (
-                <SessionItem
-                  session={session}
-                  slug={slug()}
-                  mobile={props.mobile}
-                  children={children()}
-                  sidebarExpanded={props.ctx.sidebarExpanded}
-                  sidebarHovering={props.ctx.sidebarHovering}
-                  nav={props.ctx.nav}
-                  hoverSession={props.ctx.hoverSession}
-                  setHoverSession={props.ctx.setHoverSession}
-                  clearHoverProjectSoon={props.ctx.clearHoverProjectSoon}
-                  prefetchSession={props.ctx.prefetchSession}
-                  archiveSession={props.ctx.archiveSession}
-                />
-              )}
-            </For>
-            <Show when={hasMore()}>
-              <div class="relative w-full py-1">
-                <Button
-                  variant="ghost"
-                  class="flex w-full text-left justify-start text-14-regular text-text-weak pl-9 pr-10"
-                  size="large"
-                  onClick={(e: MouseEvent) => {
-                    loadMore()
-                    ;(e.currentTarget as HTMLButtonElement).blur()
-                  }}
-                >
-                  {language.t("common.loadMore")}
-                </Button>
-              </div>
-            </Show>
-          </nav>
-        }
-      >
-        {(rpId) => (
-          <ResearchSessionTree
-            slug={slug}
-            mobile={props.mobile}
-            ctx={props.ctx}
-            showNew={showNew}
-            loading={loading}
-            sessions={sessions}
-            children={children}
-            hasMore={hasMore}
-            loadMore={loadMore}
-            researchProjectId={rpId()}
-            directory={props.project.worktree}
-          />
-        )}
+      <Show when={metadata.error}>
+        {(error) => <SessionLoadError error={error()} retry={reload} loading={metadata.loading} />}
+      </Show>
+      <Show when={state.error}>
+        {(error) => <SessionLoadError error={error()} retry={() => loadMore(0)} loading={state.loading} />}
+      </Show>
+      <Show when={researchProject.loading}>
+        <SessionSkeleton />
+      </Show>
+      <Show when={researchProject()?.error}>
+        {(error) => <SessionLoadError error={error()} retry={refetch} loading={researchProject.loading} />}
+      </Show>
+      <Show when={!researchProject.loading && !researchProject()?.error}>
+        <Show
+          when={researchProjectId()}
+          fallback={
+            <WorkspaceSessionList
+              directory={props.project.worktree}
+              slug={slug}
+              mobile={props.mobile || (!!props.ctx.page?.() && touch())}
+              ctx={props.ctx}
+              showNew={() => false}
+              loading={loading}
+              failed={!!metadata.error || !!state.error}
+              sessions={filtered}
+              children={children}
+              hasMore={hasMore}
+              loadMore={loadMore}
+              language={language}
+            />
+          }
+        >
+          {(rpId) => (
+            <ResearchSessionTree
+              slug={slug}
+              mobile={props.mobile || (!!props.ctx.page?.() && touch())}
+              ctx={props.ctx}
+              showNew={showNew}
+              loading={loading}
+              failed={!!metadata.error || !!state.error}
+              sessions={sessions}
+              records={records}
+              children={children}
+              hasMore={hasMore}
+              loadMore={loadMore}
+              researchProjectId={rpId()}
+              directory={props.project.worktree}
+            />
+          )}
+        </Show>
       </Show>
     </div>
   )

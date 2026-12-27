@@ -2,7 +2,19 @@ import { createResource, createSignal, For, Show, createEffect, onCleanup } from
 import { useGlobalSDK } from "@/context/global-sdk"
 import type { CollabMessage as CollabMessageInfo } from "@opencode-ai/sdk/v2/client"
 
-const KIND_FILTERS = ["all", "child_progress", "child_done", "child_failed", "cancel", "user_input", "system"] as const
+const KIND_FILTERS = [
+  "all",
+  "parent_instruction",
+  "child_attention",
+  "child_milestone",
+  "child_progress",
+  "child_waiting",
+  "child_done",
+  "child_failed",
+  "cancel",
+  "user_input",
+  "system",
+] as const
 type KindFilter = (typeof KIND_FILTERS)[number]
 
 type Props = {
@@ -32,8 +44,9 @@ export function CollabInboxTimeline(props: Props) {
   createEffect(() => {
     const off = sdk.event.on(props.directory, (e) => {
       if (
-        (e.type === "collab.message.posted" || e.type === "collab.message.consumed") &&
-        e.properties.recipientAgentId === props.agentId
+        ((e.type === "collab.message.posted" || e.type === "collab.message.consumed") &&
+          e.properties.recipientAgentId === props.agentId) ||
+        (e.type === "collab.message.injected" && e.properties.agentId === props.agentId)
       ) {
         void refetch()
       }

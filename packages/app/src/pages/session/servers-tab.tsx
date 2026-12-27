@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, Match, onMount, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Match, on, onCleanup, onMount, Show, Switch } from "solid-js"
 import { createStore } from "solid-js/store"
 import { useSDK } from "@/context/sdk"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
@@ -51,6 +51,12 @@ interface ServerRow {
   config: ServerConfig
   time_created: number
   time_updated: number
+}
+
+type Probe = {
+  supported: boolean
+  ok: boolean | null
+  stages: { name: string; status: "passed" | "failed" | "untested"; message: string }[]
 }
 
 type Draft = {
@@ -214,6 +220,73 @@ export function ServersTab() {
   const [mirroringId, setMirroringId] = createSignal<string | null>(null)
   const [saving, setSaving] = createSignal(false)
   const [draft, setDraft] = createStore<Draft>(blank())
+  const [health, setHealth] = createStore<{
+    supported: boolean | undefined
+    unavailable: boolean
+    attempt: number
+    results: Record<string, { pending: boolean; result?: Probe; error?: string }>
+  }>({ supported: undefined, unavailable: false, attempt: 0, results: {} })
+  const probes = new Map<string, AbortController>()
+  let capability = Promise.resolve<{ client: typeof sdk.client; signal: AbortSignal } | undefined>(undefined)
+
+  createEffect(
+    on([() => sdk.client, () => sdk.url, () => health.attempt], ([client, url]) => {
+      const controller = new AbortController()
+      setHealth({ supported: undefined, unavailable: false, results: {} })
+      capability = url
+        ? client.research.server
+            .probeSupport(undefined, {
+              signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
+              throwOnError: true,
+            })
+            .then((res) => {
+              if (typeof res.data?.supported !== "boolean") throw new Error("Invalid probe support response")
+              if (controller.signal.aborted) return
+              setHealth("supported", res.data.supported)
+              return res.data.supported ? { client, signal: controller.signal } : undefined
+            })
+            .catch(() => {
+              if (!controller.signal.aborted) setHealth("unavailable", true)
+              return undefined
+            })
+        : Promise.resolve(undefined)
+      onCleanup(() => {
+        controller.abort()
+        probes.forEach((probe) => probe.abort())
+        probes.clear()
+      })
+    }),
+  )
+
+  const probe = async (id: string, pending = capability) => {
+    const backend = await pending
+    if (!backend || backend.signal.aborted || !health.supported) return
+    probes.get(id)?.abort()
+    const controller = new AbortController()
+    probes.set(id, controller)
+    setHealth("results", id, { pending: true, result: undefined, error: undefined })
+    try {
+      const res = await backend.client.research.server.probe(
+        { serverId: id },
+        {
+          signal: AbortSignal.any([backend.signal, controller.signal, AbortSignal.timeout(65_000)]),
+          throwOnError: true,
+        },
+      )
+      if (!res.data) throw new Error("Probe returned no result")
+      if (controller.signal.aborted) return
+      if (!res.data.supported) setHealth("supported", false)
+      setHealth("results", id, { pending: false, result: res.data })
+    } catch {
+      if (controller.signal.aborted) return
+      setHealth("results", id, {
+        pending: false,
+        error: "Probe could not complete. The server configuration is still saved; retry the probe.",
+      })
+    } finally {
+      if (probes.get(id) === controller) probes.delete(id)
+    }
+  }
 
   const editing = createMemo(() => editingId() !== null)
   const mirroring = createMemo(() => servers().find((server) => server.id === mirroringId()))
@@ -239,6 +312,8 @@ export function ServersTab() {
 
   const handleDelete = async (serverId: string) => {
     await sdk.client.research.server.delete({ serverId })
+    probes.get(serverId)?.abort()
+    probes.delete(serverId)
     setServers((prev) => prev.filter((s) => s.id !== serverId))
     if (editingId() === serverId) {
       setEditingId(null)
@@ -253,14 +328,16 @@ export function ServersTab() {
 
   const handleCreate = async () => {
     if (!valid(draft)) return
+    const pending = capability
     try {
       setSaving(true)
-      await sdk.client.research.server.create({
+      const result = await sdk.client.research.server.create({
         config: buildConfig(draft) as any,
       })
       await fetchServers()
       setDraft(blank())
       setAdding(false)
+      if (result.data) void probe(result.data.id, pending)
     } catch (e) {
       console.error("Failed to create server", e)
     } finally {
@@ -271,6 +348,7 @@ export function ServersTab() {
   const handleUpdate = async () => {
     const id = editingId()
     if (!id || !valid(draft)) return
+    const pending = capability
     try {
       setSaving(true)
       const res = await fetch(`${sdk.url}/research/server/${id}`, {
@@ -288,6 +366,7 @@ export function ServersTab() {
       await fetchServers()
       setEditingId(null)
       setDraft(blank())
+      void probe(id, pending)
     } catch (e) {
       console.error("Failed to update server", e)
     } finally {
@@ -298,6 +377,7 @@ export function ServersTab() {
   const handleMirror = async () => {
     const id = mirroringId()
     if (!id || !valid(draft)) return
+    const pending = capability
     try {
       setSaving(true)
       const result = await sdk.client.research.server.mirror({
@@ -317,6 +397,7 @@ export function ServersTab() {
         title: "Server mirrored",
         description: `Copied ${result.data.copied.runtimes} runtimes, ${result.data.copied.environments} environments, and ${result.data.copied.resources} resources`,
       })
+      void probe(result.data.id, pending)
     } catch (error) {
       showToast({
         variant: "error",
@@ -620,6 +701,20 @@ export function ServersTab() {
       </div>
 
       <div class="flex-1 min-h-0 overflow-auto px-3 pb-3">
+        <Show when={health.unavailable}>
+          <div class="mb-2 rounded-md border border-border-weak-base p-3 text-11-regular text-text-weak" role="status">
+            <p>
+              Probe support could not be checked. Check the backend connection and authentication, then retry. Remote
+              probes are paused until support is confirmed.
+            </p>
+            <button
+              class="mt-2 text-text-base hover:text-text-strong transition-colors"
+              onClick={() => setHealth("attempt", (value) => value + 1)}
+            >
+              Retry support check
+            </button>
+          </div>
+        </Show>
         <Show when={adding()}>
           <Form
             saveLabel={mirroring() ? "Mirror" : "Create"}
@@ -698,6 +793,47 @@ export function ServersTab() {
                           Del
                         </button>
                       </div>
+                      <Show when={health.supported}>
+                        <div class="col-span-full border-t border-border-weak-base pt-2 text-11-regular text-text-weak">
+                          <div class="flex items-center justify-between gap-2" aria-live="polite">
+                            <span>
+                              {health.results[server.id]?.pending
+                                ? "Checking Windows connection..."
+                                : health.results[server.id]?.error ||
+                                  (health.results[server.id]?.result
+                                    ? health.results[server.id].result!.ok
+                                      ? "Basic checks passed; PTY and forwarding untested"
+                                      : "Probe failed; server configuration is saved"
+                                    : "Connection not tested")}
+                            </span>
+                            <button
+                              class="shrink-0 text-text-weak hover:text-text-strong transition-colors disabled:opacity-50"
+                              disabled={health.results[server.id]?.pending}
+                              onClick={() => void probe(server.id)}
+                            >
+                              Probe
+                            </button>
+                          </div>
+                          <Show when={health.results[server.id]?.result}>
+                            {(result) => (
+                              <dl class="mt-2 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                                <For each={result().stages}>
+                                  {(stage) => (
+                                    <>
+                                      <dt class="uppercase">{stage.name}</dt>
+                                      <dd class="min-w-0 break-words">
+                                        <span class={stage.status === "failed" ? "text-text-base" : ""}>
+                                          {stage.status}: {stage.message}
+                                        </span>
+                                      </dd>
+                                    </>
+                                  )}
+                                </For>
+                              </dl>
+                            )}
+                          </Show>
+                        </div>
+                      </Show>
                     </div>
                   )
                 }}

@@ -1,4 +1,4 @@
-import { createEffect, createSignal, on, onCleanup, onMount, Show, For } from "solid-js"
+import { createEffect, createSignal, on, onCleanup, Show, For } from "solid-js"
 import {
   SolidFlow,
   Controls,
@@ -19,6 +19,7 @@ import {
 import "@dschz/solid-flow/styles"
 import { Graph, layout } from "@dagrejs/dagre"
 import type { ResearchAtomsListResponse } from "@opencode-ai/sdk/v2"
+import { useSessionActive } from "@/context/session-view"
 import { AtomNode, type AtomNodeData } from "./atom-detail-node"
 
 type Atom = ResearchAtomsListResponse["atoms"][number]
@@ -139,29 +140,33 @@ function ScreenToFlowBridge(props: {
   return null
 }
 
-function FocusHandler(props: { focusAtomId?: string | null; nodes: Node[] }) {
+function FocusHandler(props: { active: boolean; focusAtomId?: string | null; nodes: Node[] }) {
   const { setCenter } = useSolidFlow()
   const [handled, setHandled] = createSignal<string | null>(null)
 
   createEffect(() => {
+    if (!props.active) return
     const focusId = props.focusAtomId
     if (!focusId || focusId === handled()) return
     const node = props.nodes.find((n: Node) => n.id === focusId)
     if (!node) return
-    setHandled(focusId)
     // Center on the node (offset by half node size to target center)
     const x = node.position.x + NODE_WIDTH / 2
     const y = node.position.y + NODE_HEIGHT / 2
     // Small delay to ensure the flow is mounted
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      if (!props.active) return
+      setHandled(focusId)
       setCenter(x, y, { duration: 400, zoom: 1 })
     }, 100)
+    onCleanup(() => clearTimeout(timer))
   })
 
   return null
 }
 
 export function AtomDetailView(props: {
+  active?: boolean
   atoms: Atom[]
   relations: Relation[]
   externalAtomIds: ReadonlySet<string>
@@ -182,6 +187,8 @@ export function AtomDetailView(props: {
   onRelationDelete: (input: { sourceAtomId: string; targetAtomId: string; relationType: string }) => Promise<void>
   researchProjectId: string
 }) {
+  const active = useSessionActive()
+  const visible = () => active() && props.active !== false
   const layoutResult = () => computeLayout(props.atoms, props.relations)
   const initialNodes = () => atomsToNodes(props.atoms, layoutResult().positions, props.externalAtomIds)
   const initialEdges = () => relationsToEdges(props.relations, props.externalAtomIds)
@@ -262,6 +269,7 @@ export function AtomDetailView(props: {
   let screenToFlowRef: ((pos: { x: number; y: number }) => { x: number; y: number }) | undefined
 
   const onConnect = (connection: EdgeConnection) => {
+    if (!visible()) return
     if (connection.source && connection.target && connection.source !== connection.target) {
       // solid-flow auto-adds the edge; store its id so we can remove it if user cancels
       setPendingConnection({ source: connection.source, target: connection.target, edgeId: connection.id })
@@ -279,6 +287,7 @@ export function AtomDetailView(props: {
   }
 
   const handleRelationTypeSelect = async (relationType: string) => {
+    if (!visible()) return
     const conn = pendingConnection()
     if (!conn) return
     // Remove the auto-added temp edge; server data will re-add it properly
@@ -293,6 +302,7 @@ export function AtomDetailView(props: {
   }
 
   const handleEdgeClick = ({ edge, event }: { edge: Edge; event: MouseEvent }) => {
+    if (!visible()) return
     const data = edge.data as { relationType?: string } | undefined
     if (!data?.relationType) return
     setSelectedEdge({
@@ -305,6 +315,7 @@ export function AtomDetailView(props: {
   }
 
   const handleEdgeDelete = async () => {
+    if (!visible()) return
     const edge = selectedEdge()
     if (!edge) return
     setSelectedEdge(null)
@@ -317,6 +328,7 @@ export function AtomDetailView(props: {
   }
 
   const handleEdgeTypeChange = async (nextType: string) => {
+    if (!visible()) return
     const edge = selectedEdge()
     if (!edge) return
     setSelectedEdge(null)
@@ -330,10 +342,12 @@ export function AtomDetailView(props: {
   }
 
   const handleNodeClick = ({ node }: { node: Node; event: MouseEvent | TouchEvent }) => {
+    if (!visible()) return
     props.onAtomClick(node.id)
   }
 
   const handlePaneContextMenu = ({ event }: { event: MouseEvent | PointerEvent }) => {
+    if (!visible()) return
     event.preventDefault()
     event.stopPropagation()
     if (!props.canCreate) return
@@ -347,6 +361,7 @@ export function AtomDetailView(props: {
   }
 
   const handleCreateAtom = async () => {
+    if (!visible()) return
     const name = newAtomName().trim()
     if (!name) return
     setShowCreateForm(false)
@@ -367,22 +382,24 @@ export function AtomDetailView(props: {
 
   // Delete selected nodes via keyboard
   const handleKeyDown = async (event: KeyboardEvent) => {
+    if (!visible()) return
     if (event.key !== "Delete" && event.key !== "Backspace") return
     const target = event.target as HTMLElement | null
     const tag = target?.tagName
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return
     const selected = nodes.filter((n: any) => n.selected)
+    if (selected.length > 0) event.preventDefault()
     if (selected.length > 0) lastUserActionTime = Date.now()
     for (const node of selected) {
+      if (!visible()) return
       await props.onAtomDelete(node.id)
     }
   }
 
-  onMount(() => {
+  createEffect(() => {
+    if (!visible()) return
     document.addEventListener("keydown", handleKeyDown)
-  })
-  onCleanup(() => {
-    document.removeEventListener("keydown", handleKeyDown)
+    onCleanup(() => document.removeEventListener("keydown", handleKeyDown))
   })
 
   createEffect(() => {
@@ -436,6 +453,11 @@ export function AtomDetailView(props: {
       </Show>
 
       <SolidFlow
+        deleteKey={visible() ? undefined : null}
+        selectionKey={visible() ? undefined : null}
+        multiSelectionKey={visible() ? undefined : null}
+        panActivationKey={visible() ? undefined : null}
+        zoomActivationKey={visible() ? undefined : null}
         nodes={nodes}
         edges={edges}
         nodeTypes={nodeTypes}
@@ -467,7 +489,7 @@ export function AtomDetailView(props: {
         />
         <MiniMap />
         <Background variant={"dots" as any} />
-        <FocusHandler focusAtomId={props.focusAtomId} nodes={nodes} />
+        <FocusHandler active={visible()} focusAtomId={props.focusAtomId} nodes={nodes} />
         <ScreenToFlowBridge
           onReady={(fn) => {
             screenToFlowRef = fn
@@ -476,7 +498,7 @@ export function AtomDetailView(props: {
       </SolidFlow>
 
       {/* Relation Type Picker (on connect) */}
-      <Show when={pendingConnection()}>
+      <Show when={visible() && pendingConnection()}>
         <div
           style={{
             position: "fixed",
@@ -532,7 +554,7 @@ export function AtomDetailView(props: {
       </Show>
 
       {/* Edge Context Menu (on edge click) */}
-      <Show when={selectedEdge()}>
+      <Show when={visible() && selectedEdge()}>
         {(edge) => (
           <div
             style={{
@@ -618,7 +640,7 @@ export function AtomDetailView(props: {
       </Show>
 
       {/* Create Atom Form (on right-click) */}
-      <Show when={props.canCreate && showCreateForm()}>
+      <Show when={visible() && props.canCreate && showCreateForm()}>
         <div
           style={{
             position: "fixed",

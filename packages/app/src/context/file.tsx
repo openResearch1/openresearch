@@ -1,25 +1,18 @@
 import { batch, createEffect, createMemo, onCleanup } from "solid-js"
 import { createStore, produce, reconcile } from "solid-js/store"
+import { useParams } from "@solidjs/router"
+
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { showToast } from "@opencode-ai/ui/toast"
-import { useParams } from "@solidjs/router"
 import { getFilename } from "@opencode-ai/util/path"
+
 import { useSDK } from "./sdk"
 import { useSync } from "./sync"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
+import { useSessionScope } from "./session-view"
 import { createPathHelpers } from "./file/path"
-import {
-  approxBytes,
-  evictContentLru,
-  getFileContentBytesTotal,
-  getFileContentEntryCount,
-  hasFileContent,
-  removeFileContentBytes,
-  resetFileContentLru,
-  setFileContentBytes,
-  touchFileContent,
-} from "./file/content-cache"
+import { approxBytes, createFileContentCache } from "./file/content-cache"
 import { createFileViewCache } from "./file/view-cache"
 import { createFileTreeStore } from "./file/tree-store"
 import { invalidateFromWatcher } from "./file/watcher"
@@ -33,15 +26,6 @@ import {
 
 export type { FileSelection, SelectedLineRange, FileViewState, FileState }
 export { selectionFromLines }
-export {
-  evictContentLru,
-  getFileContentBytesTotal,
-  getFileContentEntryCount,
-  removeFileContentBytes,
-  resetFileContentLru,
-  setFileContentBytes,
-  touchFileContent,
-}
 
 function errorMessage(error: unknown) {
   if (error instanceof Error && error.message) return error.message
@@ -58,11 +42,13 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     const params = useParams()
     const language = useLanguage()
     const layout = useLayout()
+    const session = useSessionScope()
 
     const scope = createMemo(() => sdk.directory)
     const path = createPathHelpers(scope)
-    const tabs = layout.tabs(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+    const tabs = layout.tabs(() => `${params.dir}${session() ? "/" + session() : ""}`)
 
+    const cache = createFileContentCache()
     const inflight = new Map<string, Promise<void>>()
     const [store, setStore] = createStore<{
       file: Record<string, FileState>
@@ -84,7 +70,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     })
 
     const evictContent = (keep?: Set<string>) => {
-      evictContentLru(keep, (target) => {
+      cache.evict(keep, (target) => {
         if (!store.file[target]) return
         setStore(
           "file",
@@ -100,7 +86,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     createEffect(() => {
       scope()
       inflight.clear()
-      resetFileContentLru()
+      cache.reset()
       batch(() => {
         setStore("file", reconcile({}))
         tree.reset()
@@ -108,7 +94,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
     })
 
     const viewCache = createFileViewCache()
-    const view = createMemo(() => viewCache.load(scope(), params.id))
+    const view = createMemo(() => viewCache.load(scope(), session()))
 
     const ensure = (file: string) => {
       if (!file) return
@@ -179,7 +165,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
           setLoaded(file, content)
 
           if (!content) return
-          touchFileContent(file, approxBytes(content))
+          cache.touch(file, approxBytes(content))
           evictContent(new Set([file]))
         })
         .catch((e) => {
@@ -211,7 +197,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
           const next = x.data
           if (!next) return next
           setLoaded(file, next)
-          touchFileContent(file, approxBytes(next))
+          cache.touch(file, approxBytes(next))
           evictContent(new Set([file]))
           return next
         },
@@ -248,11 +234,11 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
       const state = store.file[file]
       const content = state?.content
       if (!content) return state
-      if (hasFileContent(file)) {
-        touchFileContent(file)
+      if (cache.has(file)) {
+        cache.touch(file)
         return state
       }
-      touchFileContent(file, approxBytes(content))
+      cache.touch(file, approxBytes(content))
       return state
     }
 
@@ -269,6 +255,7 @@ export const { use: useFile, provider: FileProvider } = createSimpleContext({
 
     onCleanup(() => {
       stop()
+      cache.reset()
       viewCache.clear()
     })
 

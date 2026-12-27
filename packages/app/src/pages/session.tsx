@@ -1,17 +1,6 @@
 import type { Project, UserMessage } from "@opencode-ai/sdk/v2"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
-import {
-  onCleanup,
-  Show,
-  Match,
-  Suspense,
-  Switch,
-  createMemo,
-  createEffect,
-  on,
-  onMount,
-  untrack,
-} from "solid-js"
+import { onCleanup, Show, Match, Suspense, Switch, createMemo, createEffect, on, untrack } from "solid-js"
 import { createMediaQuery } from "@solid-primitives/media"
 import { createResizeObserver } from "@solid-primitives/resize-observer"
 import { useLocal } from "@/context/local"
@@ -19,7 +8,6 @@ import { selectionFromLines, useFile, type FileSelection, type SelectedLineRange
 import { createStore } from "solid-js/store"
 import { ResizeHandle } from "@opencode-ai/ui/resize-handle"
 import { Select } from "@opencode-ai/ui/select"
-import { createAutoScroll } from "@opencode-ai/ui/hooks"
 import { Button } from "@opencode-ai/ui/button"
 import { showToast } from "@opencode-ai/ui/toast"
 import { base64Encode, checksum } from "@opencode-ai/util/encode"
@@ -31,6 +19,7 @@ import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { usePrompt } from "@/context/prompt"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { useSync } from "@/context/sync"
 import { createSessionComposerState, SessionComposerRegion } from "@/pages/session/composer"
 import { useCollabActivity } from "@/pages/session/composer/session-collab-activity"
@@ -44,7 +33,7 @@ import { SessionSidePanel } from "@/pages/session/session-side-panel"
 import { TerminalPanel } from "@/pages/session/terminal-panel"
 import { createSessionHistoryWindow, emptyUserMessages } from "@/pages/session/history-window"
 import { useSessionCommands } from "@/pages/session/use-session-commands"
-import { useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
+import { createSessionScroll, useSessionHashScroll } from "@/pages/session/use-session-hash-scroll"
 import { useSessionResearch } from "@/pages/session/session-research"
 import { same } from "@/utils/same"
 import * as MessageOrder from "@/utils/message"
@@ -62,6 +51,8 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   const dialog = useDialog()
   const language = useLanguage()
   const params = useParams()
+  const active = useSessionActive()
+  const scope = useSessionScope()
   const navigate = useNavigate()
   const sdk = useSDK()
   const prompt = usePrompt()
@@ -69,6 +60,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   const [searchParams, setSearchParams] = useSearchParams<{ prompt?: string }>()
 
   createEffect(() => {
+    if (!active()) return
     if (!untrack(() => prompt.ready())) return
     prompt.ready()
     untrack(() => {
@@ -98,7 +90,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   )
   const composer = createSessionComposerState()
 
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => `${params.dir}${scope() ? "/" + scope() : ""}`)
   const workspaceKey = createMemo(() => params.dir ?? "")
   const workspaceTabs = createMemo(() => layout.tabs(workspaceKey))
   const tabs = createMemo(() => layout.tabs(sessionKey))
@@ -175,10 +167,11 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   createEffect(() => {
-    const active = tabs().active()
-    if (!active) return
+    if (!active()) return
+    const tab = tabs().active()
+    if (!tab) return
 
-    const path = file.pathFromTab(active)
+    const path = file.pathFromTab(tab)
     if (path) file.load(path)
   })
 
@@ -187,7 +180,8 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   const title = createMemo(() => {
     const value = info()?.title
     if (!value) return "Session"
-    if (/^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return "New session"
+    if (/^(New session - |Child session - )\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value))
+      return "New session"
     return value
   })
   const reviewCount = createMemo(() => Math.max(info()?.summary?.files ?? 0, diffs().length))
@@ -221,8 +215,10 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
 
   createEffect(
     on(
-      () => lastUserMessage()?.id,
-      () => {
+      () => (active() && local.model.ready() ? lastUserMessage()?.id : undefined),
+      (id) => {
+        // Returning to a view must not overwrite an unsent model choice.
+        if (!id || local.model.initialized()) return
         const msg = lastUserMessage()
         if (!msg) return
         syncSessionModel(local, msg)
@@ -236,7 +232,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
       (next, prev) => {
         if (!prev) return
         if (next.dir === prev.dir && next.id === prev.id) return
-        if (!next.id) resetSessionModel(local)
+        if (!next.id && !local.model.initialized()) resetSessionModel(local)
       },
       { defer: true },
     ),
@@ -259,11 +255,6 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     return "main"
   })
 
-  const activeMessage = createMemo(() => {
-    if (!store.messageId) return lastUserMessage()
-    const found = visibleUserMessages()?.find((m) => m.id === store.messageId)
-    return found ?? lastUserMessage()
-  })
   const sessionKind = createMemo<ResearchSessionKind | "main" | undefined>(() => {
     const kind = research.kind()
     if (kind === "experiment" || kind === "atom") return kind
@@ -334,7 +325,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   function initGit() {
-    if (ui.git) return
+    if (!active() || ui.git) return
     setUi("git", true)
     void sdk.client.project
       .initGit()
@@ -343,6 +334,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
         upsert(x.data)
       })
       .catch((err) => {
+        if (!active()) return
         showToast({
           variant: "error",
           title: language.t("common.requestFailed"),
@@ -363,6 +355,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   const scrollGestureWindowMs = 250
 
   const markScrollGesture = (target?: EventTarget | null) => {
+    if (!active()) return
     const root = scroller
     if (!root) return
 
@@ -373,10 +366,11 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     setUi("scrollGesture", Date.now())
   }
 
-  const hasScrollGesture = () => Date.now() - ui.scrollGesture < scrollGestureWindowMs
+  const hasScrollGesture = () => active() && Date.now() - ui.scrollGesture < scrollGestureWindowMs
 
   let refreshFrame: number | undefined
   let refreshTimer: number | undefined
+  let refreshed = ""
   const clearRefresh = () => {
     if (refreshFrame !== undefined) cancelAnimationFrame(refreshFrame)
     if (refreshTimer !== undefined) window.clearTimeout(refreshTimer)
@@ -384,18 +378,21 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     refreshTimer = undefined
   }
   createEffect(
-    on([() => sdk.directory, () => params.id] as const, ([directory, id]) => {
+    on([active, () => sdk.directory, () => params.id, messagesReady] as const, ([enabled, directory, id, ready]) => {
       clearRefresh()
-      if (!id) return
-      const cached = untrack(() => sync.data.message[id] !== undefined)
+      if (!enabled || !id) return
+      const key = `${directory}/${id}`
+      const initial = refreshed !== key
+      refreshed = key
       const status = untrack(() => sync.data.session_status[id]?.type)
-      const stale = cached && status !== "busy" && status !== "retry" && !sync.session.fresh(id, sessionFreshness)
+      const stale =
+        initial && ready && status !== "busy" && status !== "retry" && !sync.session.fresh(id, sessionFreshness)
       if (stale) {
         refreshFrame = requestAnimationFrame(() => {
           refreshFrame = undefined
           refreshTimer = window.setTimeout(() => {
             refreshTimer = undefined
-            if (sdk.directory !== directory || params.id !== id) return
+            if (!active() || sdk.directory !== directory || params.id !== id) return
             if (sync.session.fresh(id, sessionFreshness)) return
             const status = sync.data.session_status[id]?.type
             if (status === "busy" || status === "retry") return
@@ -403,25 +400,21 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
           }, 0)
         })
       }
+      // Shared sync is a cache hit for hot views, but recovers incomplete history after streaming races.
       void sync.session.sync(id)
+      if (initial) {
+        void sync.session.todo(id)
+        void sync.session.workflow(id)
+      }
     }),
   )
   onCleanup(clearRefresh)
 
   createEffect(
-    on([() => sdk.directory, () => params.id] as const, ([, id]) => {
-      if (!id) return
-      untrack(() => {
-        void sync.session.todo(id)
-        void sync.session.workflow(id)
-      })
-    }),
-  )
-
-  createEffect(
     on(
       () => ({ id: params.id, status: sync.data.session_status[params.id ?? ""]?.type ?? "idle" }),
       (next, prev) => {
+        if (!active()) return
         if (!prev) return
         if (!next.id || next.id !== prev.id) return
         if (next.status !== "idle") return
@@ -434,13 +427,13 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   )
 
   createEffect(() => {
-    if (!props.remote) return
+    if (!active() || !props.remote) return
     const id = params.id
     if (!id) return
 
     let busy = false
     const reload = () => {
-      if (busy) return
+      if (!active() || busy) return
       busy = true
       void sync.session.reload(id).finally(() => {
         busy = false
@@ -559,6 +552,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (!active()) return
     const path = event.composedPath()
     const target = path.find((item): item is HTMLElement => item instanceof HTMLElement)
     const activeElement = deepActiveElement()
@@ -633,7 +627,9 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     setFileTreeTab("all")
   }
 
-  const focusInput = () => inputRef?.focus()
+  const focusInput = () => {
+    if (active()) inputRef?.focus()
+  }
 
   useSessionCommands({
     navigateMessageByOffset,
@@ -797,10 +793,10 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   createEffect(
     on(
       () => tabs().active(),
-      (active) => {
-        if (!active) return
+      (tab) => {
+        if (!active() || !tab) return
         if (fileTreeTab() !== "changes") return
-        if (!file.pathFromTab(active)) return
+        if (!file.pathFromTab(tab)) return
         showAllFiles()
       },
       { defer: true },
@@ -814,15 +810,15 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   const reviewDiffTop = (path: string) => {
+    if (!active()) return
     const root = tree.reviewScroll
     if (!root) return
 
     const id = reviewDiffId(path)
     if (!id) return
 
-    const el = document.getElementById(id)
+    const el = root.querySelector(`#${CSS.escape(id)}`)
     if (!(el instanceof HTMLElement)) return
-    if (!root.contains(el)) return
 
     const a = el.getBoundingClientRect()
     const b = root.getBoundingClientRect()
@@ -849,13 +845,16 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   createEffect(() => {
+    if (!active()) return
     const pending = tree.pendingDiff
     if (!pending) return
     if (!tree.reviewScroll) return
     if (!diffsReady()) return
 
+    let cancelled = false
+    onCleanup(() => (cancelled = true))
     const attempt = (count: number) => {
-      if (tree.pendingDiff !== pending) return
+      if (cancelled || !active() || tree.pendingDiff !== pending) return
       if (count > 60) {
         setTree("pendingDiff", undefined)
         return
@@ -913,6 +912,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   })
 
   createEffect(() => {
+    if (!active()) return
     const id = params.id
     if (!id) return
 
@@ -928,6 +928,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
 
   let treeDir: string | undefined
   createEffect(() => {
+    if (!active()) return
     const dir = sdk.directory
     if (!isDesktop()) return
     if (!layout.fileTree.opened()) return
@@ -943,11 +944,12 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     on(
       () => sdk.directory,
       () => {
+        if (!active()) return
         void file.tree.list("")
 
-        const active = tabs().active()
-        if (!active) return
-        const path = file.pathFromTab(active)
+        const tab = tabs().active()
+        if (!tab) return
+        const path = file.pathFromTab(tab)
         if (!path) return
         void file.load(path, { force: true })
       },
@@ -955,9 +957,9 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     ),
   )
 
-  const autoScroll = createAutoScroll({
-    working: () => true,
-    overflowAnchor: "dynamic",
+  const autoScroll = createSessionScroll({
+    active: () => active() && !ui.timelineStaging && !mobileChanges(),
+    key: sessionKey,
   })
 
   let scrollStateFrame: number | undefined
@@ -965,12 +967,14 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   let historyFillFrame: number | undefined
   const scrollSpy = createScrollSpy({
     onActive: (id) => {
+      if (!autoScroll.ready()) return
       if (id === store.messageId) return
       setStore("messageId", id)
     },
   })
 
   const updateScrollState = (el: HTMLDivElement) => {
+    if (!autoScroll.ready() || el.clientHeight <= 0) return
     const max = el.scrollHeight - el.clientHeight
     const overflow = max > 1
     const bottom = !overflow || Math.abs(el.scrollTop) <= 2 || !autoScroll.userScrolled()
@@ -980,6 +984,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   const scheduleScrollState = (el: HTMLDivElement) => {
+    if (!autoScroll.ready()) return
     scrollStateTarget = el
     if (scrollStateFrame !== undefined) return
 
@@ -995,6 +1000,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   }
 
   const resumeScroll = () => {
+    if (!active()) return
     setStore("messageId", undefined)
     autoScroll.smoothScrollToBottom()
     clearMessageHash()
@@ -1008,7 +1014,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     on(
       autoScroll.userScrolled,
       (scrolled) => {
-        if (scrolled) return
+        if (!autoScroll.ready() || scrolled) return
         setStore("messageId", undefined)
         clearMessageHash()
       },
@@ -1032,7 +1038,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   const setScrollRef = (el: HTMLDivElement | undefined) => {
     scroller = el
     autoScroll.scrollRef(el)
-    scrollSpy.setContainer(el)
+    scrollSpy.setContainer(autoScroll.ready() ? el : undefined)
     if (!el) return
     scheduleScrollState(el)
     scheduleHistoryFill()
@@ -1041,6 +1047,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   createResizeObserver(
     () => content,
     () => {
+      if (!autoScroll.ready()) return
       const el = scroller
       if (el) scheduleScrollState(el)
       scrollSpy.markDirty()
@@ -1054,25 +1061,30 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     visibleUserMessages,
     historyMore,
     historyLoading,
-    loadMore: (sessionID) => sync.session.history.loadMore(sessionID),
+    loadMore: (sessionID) => (active() ? sync.session.history.loadMore(sessionID) : Promise.resolve()),
     userScrolled: autoScroll.userScrolled,
-    scroller: () => scroller,
+    scroller: () => (autoScroll.ready() && scroller?.clientHeight ? scroller : undefined),
   })
 
+  let filled = ""
   const scheduleHistoryFill = () => {
-    if (historyFillFrame !== undefined) return
+    if (!autoScroll.ready() || historyFillFrame !== undefined) return
 
     historyFillFrame = requestAnimationFrame(() => {
       historyFillFrame = undefined
 
-      if (!params.id || !messagesReady()) return
+      if (!autoScroll.ready() || !params.id || !messagesReady()) return
       if (ui.timelineStaging) return
       if (autoScroll.userScrolled() || historyLoading()) return
 
       const el = scroller
-      if (!el) return
+      if (!el || el.clientHeight <= 0) return
       if (el.scrollHeight > el.clientHeight + 1) return
       if (historyWindow.turnStart() <= 0 && !historyMore()) return
+
+      const key = `${sessionKey()}:${visibleUserMessages().length}:${historyWindow.turnStart()}:${el.clientHeight}:${el.scrollHeight}`
+      if (filled === key) return
+      filled = key
 
       void historyWindow.loadAndReveal()
     })
@@ -1102,6 +1114,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
   createResizeObserver(
     () => promptDock,
     ({ height }) => {
+      if (!autoScroll.ready() || height <= 0) return
       const next = Math.ceil(height)
 
       if (next === dockHeight) return
@@ -1120,10 +1133,10 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     },
   )
 
-  const { applyHash, clearMessageHash, scrollToMessage } = useSessionHashScroll({
+  const { clearMessageHash, scrollToMessage } = useSessionHashScroll({
     sessionKey,
     sessionID: () => params.id,
-    messagesReady: () => messagesReady() && !ui.timelineStaging,
+    messagesReady: () => messagesReady() && autoScroll.ready(),
     visibleUserMessages,
     turnStart: historyWindow.turnStart,
     currentMessageId: () => store.messageId,
@@ -1132,18 +1145,34 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     setActiveMessage,
     setTurnStart: historyWindow.setTurnStart,
     autoScroll,
-    scroller: () => scroller,
+    scroller: () => (autoScroll.ready() ? scroller : undefined),
     anchor,
     scheduleScrollState,
     consumePendingMessage: layout.pendingMessage.consume,
   })
 
-  onMount(() => {
+  createEffect(() => {
+    if (!active()) return
     document.addEventListener("keydown", handleKeyDown)
+    onCleanup(() => document.removeEventListener("keydown", handleKeyDown))
+  })
+
+  createEffect(() => {
+    if (!autoScroll.ready()) {
+      scrollSpy.setContainer(undefined)
+      if (scrollStateFrame !== undefined) cancelAnimationFrame(scrollStateFrame)
+      if (historyFillFrame !== undefined) cancelAnimationFrame(historyFillFrame)
+      scrollStateFrame = undefined
+      scrollStateTarget = undefined
+      historyFillFrame = undefined
+      return
+    }
+    scrollSpy.setContainer(scroller)
+    if (scroller) scheduleScrollState(scroller)
+    scheduleHistoryFill()
   })
 
   onCleanup(() => {
-    document.removeEventListener("keydown", handleKeyDown)
     scrollSpy.destroy()
     if (scrollStateFrame !== undefined) cancelAnimationFrame(scrollStateFrame)
     if (historyFillFrame !== undefined) cancelAnimationFrame(historyFillFrame)
@@ -1165,7 +1194,11 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
     >
       <Show
         when={props.remote}
-        fallback={<SessionHeader />}
+        fallback={
+          <Show when={active()}>
+            <SessionHeader />
+          </Show>
+        }
       >
         <div class="h-[52px] shrink-0 flex items-center gap-2 px-3 border-b border-border-weak-base bg-background-stronger/95 backdrop-blur">
           <button
@@ -1210,7 +1243,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
             <Switch>
               <Match when={params.id}>
                 <Show
-                  when={activeMessage()}
+                  when={visibleUserMessages().length > 0 || historyMore()}
                   fallback={
                     <Show
                       when={researchSessionKind()}
@@ -1248,38 +1281,22 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
                     onResumeScroll={resumeScroll}
                     setScrollRef={setScrollRef}
                     onScheduleScrollState={scheduleScrollState}
-                    onAutoScrollHandleScroll={autoScroll.handleScroll}
+                    onAutoScrollHandleScroll={() => active() && autoScroll.handleScroll()}
                     onMarkScrollGesture={markScrollGesture}
                     hasScrollGesture={hasScrollGesture}
                     isDesktop={isDesktop()}
-                    onScrollSpyScroll={scrollSpy.onScroll}
-                    onTurnBackfillScroll={historyWindow.onScrollerScroll}
-                    onAutoScrollInteraction={autoScroll.handleInteraction}
-                    onPreserveScrollAnchor={autoScroll.preserve}
+                    onScrollSpyScroll={() => active() && scrollSpy.onScroll()}
+                    onTurnBackfillScroll={() => active() && historyWindow.onScrollerScroll()}
+                    onAutoScrollInteraction={() => active() && autoScroll.handleInteraction()}
+                    onPreserveScrollAnchor={(target) => active() && autoScroll.preserve(target)}
                     onStagingChange={(value) => {
                       setUi("timelineStaging", value)
                       if (!value) scheduleHistoryFill()
                     }}
                     onStagingReady={() => {
-                      const target =
-                        ui.pendingMessage ?? store.messageId ?? layout.pendingMessage.consume(sessionKey())
+                      if (!active()) return
+                      const target = ui.pendingMessage ?? store.messageId ?? layout.pendingMessage.consume(sessionKey())
                       if (target && ui.pendingMessage !== target) setUi("pendingMessage", target)
-                      if (window.location.hash || target) {
-                        return new Promise<void>((resolve) => {
-                          requestAnimationFrame(() => {
-                            if (window.location.hash) {
-                              applyHash("auto")
-                            } else {
-                              const message = visibleUserMessages().find((item) => item.id === target)
-                              if (message) scrollToMessage(message, "auto")
-                            }
-                            requestAnimationFrame(() => resolve())
-                          })
-                        })
-                      }
-                      autoScroll.snapToBottom()
-                      const root = scroller
-                      if (root) scheduleScrollState(root)
                     }}
                     centered={centered()}
                     collabActivity={collabActivity}
@@ -1294,6 +1311,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
                     historyMore={historyMore()}
                     historyLoading={historyLoading()}
                     onLoadEarlier={() => {
+                      if (!active()) return
                       void historyWindow.loadAndReveal()
                     }}
                     renderedUserMessages={historyWindow.renderedUserMessages()}
@@ -1380,7 +1398,7 @@ export default function Page(props: { remote?: boolean; backHref?: string } = {}
         </Show>
       </div>
 
-      <Show when={!props.remote}>
+      <Show when={active() && !props.remote}>
         <TerminalPanel />
       </Show>
     </div>

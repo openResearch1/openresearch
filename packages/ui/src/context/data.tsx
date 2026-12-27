@@ -1,8 +1,10 @@
-import type { Message, Session, Part, FileDiff, SessionStatus, ProviderListResponse } from "@opencode-ai/sdk/v2"
+import type { Agent, Message, Session, Part, FileDiff, SessionStatus, ProviderListResponse } from "@opencode-ai/sdk/v2"
+import { agentColor } from "../theme/agent"
 import { createSimpleContext } from "./helper"
 import { PreloadMultiFileDiffResult } from "@pierre/diffs/ssr"
 
 type Data = {
+  agent?: Pick<Agent, "name" | "color">[]
   provider?: ProviderListResponse
   session: Session[]
   session_status: {
@@ -55,6 +57,9 @@ export const { use: useData, provider: DataProvider } = createSimpleContext({
       },
       get directory() {
         return props.directory
+      },
+      agentColor(type: string) {
+        return agentColor(type, props.data.agent?.find((item) => item.name === type)?.color)
       },
       navigateToSession: props.onNavigateToSession,
       sessionHref: props.onSessionHref,

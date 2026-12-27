@@ -1,5 +1,9 @@
 import { createResource, For, Show, createEffect, onCleanup } from "solid-js"
+import { useData } from "@opencode-ai/ui/context"
+import { agentType } from "@opencode-ai/ui/theme/agent"
 import { useGlobalSDK } from "@/context/global-sdk"
+import { useLanguage } from "@/context/language"
+import { statuses, tone } from "./labels"
 import type { CollabAgent } from "@opencode-ai/sdk/v2/client"
 
 type Props = {
@@ -8,17 +12,6 @@ type Props = {
   anchorAgentId?: string
   onSelect?: (agentId: string) => void
   selectedAgentId?: string
-}
-
-const STATUS_COLOR: Record<string, string> = {
-  idle: "var(--sl-color-text-secondary, #888)",
-  pending: "var(--sl-color-text-secondary, #888)",
-  running: "var(--sl-color-green, #2ea043)",
-  blocked_on_children: "var(--sl-color-yellow, #d4a017)",
-  waiting_interaction: "var(--sl-color-yellow, #d4a017)",
-  completed: "var(--sl-color-blue, #3b82f6)",
-  failed: "var(--sl-color-red, #da3633)",
-  canceled: "var(--sl-color-gray, #6b7280)",
 }
 
 export function CollabAgentTree(props: Props) {
@@ -80,24 +73,26 @@ type NodeProps = {
 }
 
 function TreeNode(props: NodeProps) {
+  const data = useData()
+  const language = useLanguage()
   const children = () => props.childrenOf(props.nodes, props.node.id)
-  const color = () => STATUS_COLOR[props.node.status] ?? "inherit"
+  const color = () => data.agentColor(agentType(props.node))
   const selected = () => props.node.id === props.selectedAgentId
   return (
     <div>
       <div
         style={{
-          "padding-left": `${props.depth * 16}px`,
+          "margin-left": `${props.depth * 16}px`,
           cursor: "pointer",
           padding: "2px 4px",
-          background: selected() ? "rgba(100,100,255,0.1)" : "transparent",
+          background: selected() ? `color-mix(in oklab, ${color()} 10%, transparent)` : "transparent",
           "border-left": `3px solid ${color()}`,
         }}
         onClick={() => props.onSelect?.(props.node.id)}
       >
-        <span style={{ color: color(), "font-weight": 600 }}>{props.node.status}</span>
+        <span style={{ color: tone(props.node.status), "font-weight": 600 }}>{language.t(statuses[props.node.status])}</span>
         {" · "}
-        <span>{props.node.name}</span> <span style={{ opacity: 0.6 }}>[{props.node.subagent_type}]</span>
+        <span>{props.node.name}</span> <span style={{ color: color() }}>[{agentType(props.node)}]</span>
         {props.node.active_children > 0 && (
           <span style={{ opacity: 0.7 }}> · children: {props.node.active_children}</span>
         )}

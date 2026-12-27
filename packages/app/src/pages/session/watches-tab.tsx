@@ -1,10 +1,11 @@
-import { createMemo, createSignal, For, Match, onCleanup, onMount, Show, Switch } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Match, onCleanup, Show, Switch } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Dialog } from "@opencode-ai/ui/dialog"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useData } from "@opencode-ai/ui/context"
 import { showToast } from "@opencode-ai/ui/toast"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive } from "@/context/session-view"
 import { legacyTask, RemoteTaskPanel } from "@/pages/session/remote-task-panel"
 
 export interface RemoteTaskRow {
@@ -98,6 +99,7 @@ function watchNotice(watch: WatchRow) {
 
 export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: string) => void }) {
   const sdk = useSDK()
+  const active = useSessionActive()
   const data = useData()
   const dialog = useDialog()
   const [watches, setWatches] = createSignal<WatchRow[]>([])
@@ -108,6 +110,7 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
   const rows = createMemo(() => watches().filter((watch) => !props.expId || watch.exp_id === props.expId))
 
   const fetchWatches = async () => {
+    if (!active()) return
     try {
       setLoading(true)
       setError(false)
@@ -122,15 +125,18 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
     }
   }
 
-  onMount(() => {
+  createEffect(() => {
+    if (!active()) return
     fetchWatches()
     const timer = window.setInterval(fetchWatches, 10000)
     onCleanup(() => window.clearInterval(timer))
   })
 
   const goToSession = async (expId: string) => {
+    if (!active()) return
     try {
       const res = await sdk.client.research.experiment.session.create({ expId })
+      if (!active()) return
       const sessionId = res.data?.session_id
       if (sessionId) {
         data.navigateToSession?.(sessionId)
@@ -141,10 +147,12 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
   }
 
   const openFile = (filePath: string) => {
+    if (!active()) return
     props.onOpenFile?.(filePath)
   }
 
   const openLog = async (watch: WatchRow, task?: RemoteTaskRow) => {
+    if (!active()) return
     try {
       const encodedDirectory = /[^\x00-\x7F]/.test(sdk.directory) ? encodeURIComponent(sdk.directory) : sdk.directory
       const params = task?.task_id ? `?taskId=${encodeURIComponent(task.task_id)}` : ""
@@ -155,8 +163,13 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
       })
       if (!res.ok) throw new Error(await res.text())
       const log = (await res.json()) as { ok: boolean; path: string; content: string }
-      if (!log) return
-      dialog.show(() => <DialogRemoteLog title={task?.title ?? watch.title} path={log.path} content={log.content} />)
+      if (!active() || !log) return
+      dialog.show(() => {
+        createEffect(() => {
+          if (!active()) dialog.close()
+        })
+        return <DialogRemoteLog title={task?.title ?? watch.title} path={log.path} content={log.content} />
+      })
     } catch (err) {
       const message = err instanceof Error ? err.message : "Failed to load remote log"
       showToast({ title: "Failed to load remote log", description: message })
@@ -164,6 +177,7 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
   }
 
   const refreshWatch = async (watchId: string, mode: "wandb" | "remote-task") => {
+    if (!active()) return
     try {
       setSyncing((prev) => ({ ...prev, [watchId]: true }))
       const encodedDirectory = /[^\x00-\x7F]/.test(sdk.directory) ? encodeURIComponent(sdk.directory) : sdk.directory
@@ -185,6 +199,7 @@ export function WatchesTab(props: { expId?: string; onOpenFile?: (filePath: stri
   }
 
   const deleteWatch = async (watchId: string) => {
+    if (!active()) return
     try {
       await sdk.client.research.experimentWatch.delete({ watchId })
       await fetchWatches()

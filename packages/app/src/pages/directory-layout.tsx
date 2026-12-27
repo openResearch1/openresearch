@@ -4,6 +4,7 @@ import { useLocation, useNavigate, useParams } from "@solidjs/router"
 
 import type { CollabAgent } from "@opencode-ai/sdk/v2"
 import { DataProvider, type AgentInfo, type AgentTarget } from "@opencode-ai/ui/context"
+import { agentType } from "@opencode-ai/ui/theme/agent"
 import { showToast } from "@opencode-ai/ui/toast"
 import { base64Encode } from "@opencode-ai/util/encode"
 import { retry } from "@opencode-ai/util/retry"
@@ -15,6 +16,7 @@ import { useGlobalSDK } from "@/context/global-sdk"
 import { decode64 } from "@/utils/base64"
 import { useLanguage } from "@/context/language"
 import { primeSessionResearch } from "@/pages/session/session-research"
+import { useSessionTabs } from "@/context/session-tabs"
 
 export function DirectoryDataProvider(props: ParentProps<{ directory: string; remote?: boolean }>) {
   const navigate = useNavigate()
@@ -22,6 +24,7 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
   const sdk = useSDK()
   const sync = useSync()
   const language = useLanguage()
+  const tabs = useSessionTabs()
   const cache = new Map<string, AgentInfo>()
   const inflight = new Map<string, Promise<AgentInfo | undefined>>()
   let catalog: Promise<AgentInfo[]> | undefined
@@ -29,8 +32,6 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
   const slug = createMemo(() => base64Encode(props.directory))
   const path = (sessionID: string) =>
     props.remote ? `/remote/session/${slug()}/${sessionID}` : `/${slug()}/session/${sessionID}`
-  const kind = (agent: CollabAgent) =>
-    agent.subagent_type === "research" && typeof agent.spec.metadata?.atomId === "string" ? "atom" : agent.subagent_type
   const keys = (target: AgentTarget) =>
     [
       target.agentId ? `agent:${target.agentId}` : undefined,
@@ -44,11 +45,11 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
   }
   const describe = (agent: CollabAgent) =>
     remember({
-      type: kind(agent),
+      type: agentType(agent),
       name: agent.name,
       agentId: agent.id,
       sessionId: agent.session_id,
-      atomId: typeof agent.spec.metadata?.atomId === "string" ? agent.spec.metadata.atomId : undefined,
+      atomId: agent.subagent_type === "research" && typeof agent.spec.metadata?.atomId === "string" ? agent.spec.metadata.atomId : undefined,
       experimentId: typeof agent.spec.metadata?.expId === "string" ? agent.spec.metadata.expId : undefined,
     })
   const list = () => {
@@ -143,8 +144,8 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
     retry(async () => {
       const [project, atom, experiment] = await Promise.all([
         projectID
-          ? sdk.client.research.project.get({ projectId: projectID }).then((result) => {
-              if (result.error && result.response.status !== 404) throw result.error
+          ? sdk.client.research.project.get({ projectId: projectID }, { throwOnError: false }).then((result) => {
+              if (result.error && result.response?.status !== 404) throw result.error
               return result.data ?? null
             })
           : Promise.resolve(null),
@@ -171,6 +172,11 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
     const projectID = sync.project?.id
     const source = params.id
     const href = path(sessionID)
+    const tab = tabs?.all().find((tab) => tab.directory === directory && tab.session === sessionID)
+    if (tab && tabs?.hot().includes(tab.id)) {
+      navigate(href)
+      return
+    }
     void Promise.all([
       sync.session.sync(sessionID),
       props.remote ? Promise.resolve() : prefetchResearch(directory, sessionID, projectID),
@@ -182,6 +188,12 @@ export function DirectoryDataProvider(props: ParentProps<{ directory: string; re
       })
       .catch((error) => {
         if (current !== version) return
+        if (sdk.directory !== directory || params.id !== source) return
+        // Research metadata is auxiliary; a loaded session remains navigable if it is unavailable.
+        if (sync.session.get(sessionID) && sync.data.message[sessionID] !== undefined) {
+          navigate(href)
+          return
+        }
         showToast({
           variant: "error",
           title: language.t("common.requestFailed"),

@@ -1,6 +1,7 @@
 import { createEffect, createResource, createSignal, onCleanup, Show } from "solid-js"
 import { useData } from "@opencode-ai/ui/context"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive } from "@/context/session-view"
 import { ExpProgressTab, ExpPlanTab, ExpHistoryChangeTab, ExpResultTab } from "./experiment-tab"
 import type { CommitDiff } from "./experiment-tab"
 
@@ -26,6 +27,7 @@ export function ExpDetailPanel(props: {
   onDelete?: (expId: string) => Promise<void>
 }) {
   const sdk = useSDK()
+  const active = useSessionActive()
   const data = useData()
   const [panelWidth, setPanelWidth] = createSignal(PANEL_DEFAULT_WIDTH)
   const [dragging, setDragging] = createSignal(false)
@@ -59,11 +61,12 @@ export function ExpDetailPanel(props: {
 
   // Fetch experiment data: expId → session → bySession
   const [experiment, { refetch: refetchExperiment }] = createResource(
-    () => props.expId,
+    () => active() && props.expId,
     async (expId) => {
       if (!expId) return null
       try {
         const sessionRes = await sdk.client.research.experiment.session.create({ expId })
+        if (!active() || props.expId !== expId) return null
         const sessionId = sessionRes.data?.session_id
         if (!sessionId) return null
         setExpSessionId(sessionId)
@@ -78,10 +81,12 @@ export function ExpDetailPanel(props: {
 
   // Notify parent of session ID changes
   createEffect(() => {
+    if (!active()) return
     props.onExpSessionId?.(expSessionId())
   })
 
   const navigateToExpSession = () => {
+    if (!active()) return
     const sessionId = expSessionId()
     if (sessionId) {
       data.navigateToSession?.(sessionId)
@@ -89,7 +94,7 @@ export function ExpDetailPanel(props: {
   }
 
   const handleDelete = async () => {
-    if (!props.onDelete || deleting()) return
+    if (!active() || !props.onDelete || deleting()) return
     setDeleting(true)
     try {
       await props.onDelete(props.expId)
@@ -103,7 +108,7 @@ export function ExpDetailPanel(props: {
 
   // Fetch commits for changes tab
   const [experimentDiff, { refetch: refetchDiff }] = createResource(
-    () => props.expId,
+    () => active() && props.expId,
     async (expId) => {
       if (!expId) return []
       try {
@@ -123,6 +128,7 @@ export function ExpDetailPanel(props: {
 
   // Auto-refresh while running
   createEffect(() => {
+    if (!active()) return
     const exp = experiment()
     if (!exp || exp.status !== "running") return
     const interval = setInterval(() => {
@@ -134,6 +140,7 @@ export function ExpDetailPanel(props: {
 
   // Poll changes every 5s when changes tab is active
   createEffect(() => {
+    if (!active()) return
     if (rightTab() !== "changes") return
     refetchDiff()
     const timer = setInterval(() => refetchDiff(), 5000)

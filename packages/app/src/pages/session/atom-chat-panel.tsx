@@ -8,6 +8,7 @@ import { useSDK } from "@/context/sdk"
 import { useSync } from "@/context/sync"
 import { useSettings } from "@/context/settings"
 import { SessionIDProvider } from "@/context/session-id"
+import { useSessionActive } from "@/context/session-view"
 import { createAutoScroll } from "@opencode-ai/ui/hooks"
 import { SessionComposerRegion } from "@/pages/session/composer/session-composer-region"
 import { createSessionComposerState } from "@/pages/session/composer/session-composer-state"
@@ -16,6 +17,7 @@ import { createSessionHistoryWindow } from "@/pages/session/history-window"
 import { createTimelineStaging } from "@/pages/session/timeline-staging"
 import { useSessionResearch } from "@/pages/session/session-research"
 import * as MessageOrder from "@/utils/message"
+import { createTurns, Delivery } from "./steering"
 
 const CHAT_MIN_WIDTH = 360
 const CHAT_MAX_WIDTH = 900
@@ -26,23 +28,17 @@ export function AtomChatPanel(props: { atomSessionId: string; onClose: () => voi
   const parent = useData()
   const sdk = useSDK()
   const sync = useSync()
+  const active = useSessionActive()
   const [panelWidth, setPanelWidth] = createSignal(CHAT_DEFAULT_WIDTH)
   const [dragging, setDragging] = createSignal(false)
   const load = (id: string) => {
+    if (!active()) return
     const cached = sync.data.message[id] !== undefined
     const status = sync.data.session_status[id]?.type
     if (!cached || status === "busy" || status === "retry") return sync.session.sync(id)
     if (sync.session.fresh(id, SESSION_FRESHNESS)) return sync.session.sync(id)
     return sync.session.reload(id)
   }
-
-  // Sync session data so messages are loaded
-  createEffect(
-    on(
-      () => props.atomSessionId,
-      (id) => void load(id),
-    ),
-  )
 
   // Session stack for navigating into child agent sessions
   const [sessionStack, setSessionStack] = createSignal<string[]>([])
@@ -53,14 +49,14 @@ export function AtomChatPanel(props: { atomSessionId: string; onClose: () => voi
   const canGoBack = createMemo(() => sessionStack().length > 0)
 
   const navigateToChildSession = (sessionID: string) => {
+    if (!active()) return
     setSessionStack((prev) => [...prev, sessionID])
-    void load(sessionID)
   }
 
   const goBack = () => {
+    if (!active()) return
     const next = sessionStack().slice(0, -1)
     setSessionStack(next)
-    void load(next.at(-1) ?? props.atomSessionId)
   }
 
   // Reset stack when root atom session changes
@@ -68,6 +64,15 @@ export function AtomChatPanel(props: { atomSessionId: string; onClose: () => voi
     props.atomSessionId
     setSessionStack([])
   })
+
+  createEffect(
+    on(
+      () => [active(), currentSessionID()] as const,
+      ([visible, id]) => {
+        if (visible) void load(id)
+      },
+    ),
+  )
 
   const handleResizeStart = (e: MouseEvent) => {
     e.preventDefault()
@@ -164,6 +169,7 @@ export function AtomChatPanel(props: { atomSessionId: string; onClose: () => voi
 function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack: () => void }) {
   const settings = useSettings()
   const sync = useSync()
+  const active = useSessionActive()
   const collabActivity = useCollabActivity(() => props.sessionID)
   const research = useSessionResearch(() => props.sessionID)
   const kind = createMemo(() => {
@@ -185,12 +191,13 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
   const userMessages = createMemo(() => visible().filter((m): m is UserMessage => m.role === "user"))
   const order = createMemo(() => new Map(userMessages().map((message, index) => [message.id, index])))
   const sessionStatus = createMemo(() => sync.data.session_status[props.sessionID]?.type ?? "idle")
-  const working = createMemo(() => sessionStatus() === "busy")
+  const working = createMemo(() => active() && sessionStatus() === "busy")
 
   createEffect(
     on(
       sessionStatus,
       (status, prev) => {
+        if (!active()) return
         if (status !== "idle") return
         if (prev !== "busy" && prev !== "retry") return
         if (sync.data.message[props.sessionID] === undefined) return
@@ -237,9 +244,9 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
     visibleUserMessages: userMessages,
     historyMore,
     historyLoading,
-    loadMore: (id) => sync.session.history.loadMore(id),
+    loadMore: (id) => (active() ? sync.session.history.loadMore(id) : Promise.resolve()),
     userScrolled: autoScroll.userScrolled,
-    scroller: () => scroller,
+    scroller: () => (active() ? scroller : undefined),
   })
 
   // Progressive staging
@@ -248,10 +255,12 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
     turnStart: () => historyWindow.turnStart(),
     messages: () => historyWindow.renderedUserMessages(),
     config: { init: 1, batch: 3 },
-    onReady: () => autoScroll.snapToBottom(),
+    onReady: () => {
+      if (active()) autoScroll.snapToBottom()
+    },
   })
 
-  const rendered = createMemo(() => staging.messages().map((msg) => msg.id))
+  const turns = createTurns(() => props.sessionID, staging.messages)
   const timelineReady = createMemo(
     () => sync.data.message[props.sessionID] !== undefined && (userMessages().length === 0 || staging.ready()),
   )
@@ -264,6 +273,7 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
     if (scrollStateRaf !== undefined) cancelAnimationFrame(scrollStateRaf)
     scrollStateRaf = requestAnimationFrame(() => {
       scrollStateRaf = undefined
+      if (!active()) return
       const max = el.scrollHeight - el.clientHeight
       const overflow = max > 1
       // column-reverse: scrollTop=0 is bottom, negative is scrolled up
@@ -276,12 +286,13 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
   createEffect(
     on(
       () => props.sessionID,
-      () => autoScroll.snapToBottom(),
+      () => active() && autoScroll.snapToBottom(),
       { defer: true },
     ),
   )
 
   const handleScroll = () => {
+    if (!active()) return
     autoScroll.handleScroll()
     historyWindow.onScrollerScroll()
     if (scroller) scheduleScrollState(scroller)
@@ -374,21 +385,26 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
                 </div>
               }
             >
-              <For each={rendered()}>
-                {(messageID) => {
+              <For each={turns.keys()}>
+                {(key) => {
+                  const id = createMemo(() => turns.id(key))
+                  const preview = createMemo(() => turns.preview(key))
                   const isNew = staging.ready()
-                  const active = createMemo(() => activeMessageID() === messageID)
+                  const active = createMemo(() =>
+                    turns.steering(key) ? pending()?.parentID === id() : activeMessageID() === id(),
+                  )
                   const queued = createMemo(() => {
-                    if (active()) return false
+                    if (active() || turns.steering(key)) return false
                     const activeID = activeMessageID()
-                    if (activeID) return (order().get(messageID) ?? -1) > (order().get(activeID) ?? -1)
+                    if (activeID) return (order().get(id()) ?? -1) > (order().get(activeID) ?? -1)
                     return false
                   })
                   return (
                     <div class="min-w-0 w-full max-w-full">
                       <SessionTurn
                         sessionID={props.sessionID}
-                        messageID={messageID}
+                        messageID={id()}
+                        preview={preview()}
                         active={active()}
                         queued={queued()}
                         animate={isNew || active()}
@@ -401,6 +417,7 @@ function AtomChatInner(props: { sessionID: string; canGoBack: boolean; onGoBack:
                           container: "w-full px-4 md:px-5",
                         }}
                       />
+                      <Show when={preview()}>{(item) => <Delivery item={item()} />}</Show>
                     </div>
                   )
                 }}

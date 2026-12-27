@@ -37,6 +37,7 @@ import { useDialog } from "../context/dialog"
 import { type UiI18n, useI18n } from "../context/i18n"
 import { GenericTool, ToolCall } from "./basic-tool"
 import { Accordion } from "./accordion"
+import { Collapsible } from "./collapsible"
 import { StickyAccordionHeader } from "./sticky-accordion-header"
 import { Card } from "./card"
 import { FileIcon } from "./file-icon"
@@ -162,6 +163,7 @@ function clean(name: string | undefined, type: string) {
 }
 
 function localAgentInfo(store: ReturnType<typeof useData>["store"], target: AgentTarget): AgentInfo | undefined {
+  if (!target.agentId && !target.sessionId && !target.atomId && !target.experimentId) return
   const tools = Object.values(store.part)
     .flat()
     .filter((part): part is ToolPart => part.type === "tool")
@@ -170,7 +172,7 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
       const agent = meta?.agentId ?? meta?.agent_id
       const session = meta?.sessionId ?? meta?.session_id
       const atom = meta?.atomId ?? part.state.input.atom_id
-      const experiment = meta?.expId ?? part.state.input.expId
+      const experiment = meta?.expId ?? meta?.exp_id ?? part.state.input.expId ?? part.state.input.exp_id
       return (
         (target.agentId && agent === target.agentId) ||
         (target.sessionId && session === target.sessionId) ||
@@ -189,11 +191,15 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
         (target.sessionId && part.childSessionId === target.sessionId),
     )
   const callbackInfo = named(callback?.childName)
-  if (callbackInfo) return { ...target, ...callbackInfo }
+  const sessionId = target.sessionId ?? callback?.childSessionId ?? tools
+    .map((part) => "metadata" in part.state ? part.state.metadata : undefined)
+    .map((meta) => meta?.sessionId ?? meta?.session_id)
+    .find((id): id is string => typeof id === "string" && !!id)
+  if (callbackInfo) return { ...target, ...callbackInfo, sessionId }
 
-  const session = target.sessionId ? store.session.find((item) => item.id === target.sessionId) : undefined
+  const session = sessionId ? store.session.find((item) => item.id === sessionId) : undefined
   const sessionInfo = named(session?.title)
-  if (sessionInfo) return { ...target, ...sessionInfo }
+  if (sessionInfo) return { ...target, ...sessionInfo, sessionId }
 
   const delegate = match("delegate_atom")
   if (delegate) {
@@ -208,6 +214,7 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
     return {
       ...target,
       type: "atom",
+      sessionId,
       name: typeof atom?.name === "string" ? atom.name : undefined,
       atomId,
     }
@@ -219,6 +226,7 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
     return {
       ...target,
       type: "experiment",
+      sessionId,
       name: typeof experiment.state.input.expName === "string" ? experiment.state.input.expName : undefined,
       experimentId: target.experimentId ?? (meta?.expId as string | undefined),
     }
@@ -230,6 +238,7 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
       return {
         ...target,
         type,
+        sessionId,
         name: typeof spawn.state.input.name === "string" ? spawn.state.input.name : undefined,
       }
     }
@@ -245,11 +254,13 @@ function localAgentInfo(store: ReturnType<typeof useData>["store"], target: Agen
       }
     }
   }
+  if (callback?.childName) return { ...target, type: "agent", name: callback.childName, sessionId }
 }
 
 function useAgentInfo(target: () => AgentTarget, forced?: () => string | undefined) {
   const data = useData()
   const local = createMemo(() => localAgentInfo(data.store, target()))
+  const known = () => local()?.name && local()?.type !== "agent"
   const [resolved, setResolved] = createSignal<AgentInfo>()
   let version = 0
   createEffect(
@@ -262,7 +273,7 @@ function useAgentInfo(target: () => AgentTarget, forced?: () => string | undefin
         const value = target()
         const current = ++version
         setResolved(undefined)
-        if (local()?.name) return
+        if (known()) return
         if (!value.agentId && !value.sessionId && !value.atomId && !value.experimentId) return
         void Promise.resolve(data.resolveAgentInfo?.(value))
           .then((info) => {
@@ -274,7 +285,7 @@ function useAgentInfo(target: () => AgentTarget, forced?: () => string | undefin
   )
   onCleanup(() => version++)
   return createMemo(() => {
-    const found = local()?.name ? local() : (resolved() ?? local())
+    const found = known() ? local() : (resolved() ?? local())
     const type = forced?.() ?? found?.type ?? "agent"
     return { ...target(), ...found, type, name: clean(found?.name, type) }
   })
@@ -313,11 +324,24 @@ function taskTitle(...values: unknown[]) {
     .find((value): value is string => !!value)
 }
 
-const subagents = new Set(["task", "spawn_agent", "resume_agent", "delegate_atom"])
+const subagents = new Set(["task", "spawn_agent", "resume_agent", "delegate_atom", "delegate_experiment"])
+const coordination = new Set(["steer_agent", "pause_agent", "report_parent"])
+
+function action(i18n: UiI18n, tool: string, input: Record<string, unknown>) {
+  if (tool === "report_parent") return i18n.t("ui.collab.report")
+  if (tool === "pause_agent") return i18n.t(input.paused === false ? "ui.collab.unpause" : "ui.collab.pause")
+  return i18n.t(input.priority === "urgent" ? "ui.collab.urgent" : "ui.collab.steer")
+}
 
 export function getToolInfo(tool: string, input: any = {}): ToolInfo {
   const i18n = useI18n()
   switch (tool) {
+    case "steer_agent":
+    case "pause_agent":
+    case "report_parent":
+      return { icon: "bubble-5", title: action(i18n, tool, input) }
+    case "delegate_experiment":
+      return { icon: "task", title: i18n.t("ui.collab.delegate"), subtitle: taskTitle(input.prompt) }
     case "read":
       return {
         icon: "glasses",
@@ -930,7 +954,7 @@ export function UserMessageDisplay(props: {
     if (!PART_MAPPING[p.type]) return false
     if (p.type === "text" || p.type === "file") return false
     if (p.type === "collab_return")
-      return ["child_done", "child_failed", "child_waiting", "remote_task_terminal", "scheduled_task_due"].includes(
+      return ["child_done", "child_failed", "child_waiting", "child_attention", "child_milestone", "remote_task_terminal", "scheduled_task_due"].includes(
         (p as unknown as { kind: string }).kind,
       )
     return true
@@ -1278,15 +1302,29 @@ PART_MAPPING["tool"] = function ToolPartDisplay(props) {
           <Match when={part.state.status === "error" && part.state.error}>
             {(error) => {
               const cleaned = error().replace("Error: ", "")
+              if (coordination.has(part.tool)) {
+                return (
+                  <CoordinationTool
+                    tool={part.tool}
+                    input={input()}
+                    metadata={partMetadata()}
+                    status="error"
+                    error={cleaned}
+                    hideDetails={props.hideDetails}
+                  />
+                )
+              }
               if (subagents.has(part.tool)) {
                 const meta = part.state.status === "error" ? (part.state.metadata ?? {}) : {}
                 const agentId = meta.agentId ?? meta.agent_id
                 const sessionId = meta.sessionId ?? meta.session_id
                 const atomId = input().atom_id
+                const experiment = input().exp_id
                 const target: AgentTarget = {
                   agentId: typeof agentId === "string" ? agentId : undefined,
                   sessionId: typeof sessionId === "string" ? sessionId : undefined,
                   atomId: typeof atomId === "string" ? atomId : undefined,
+                  experimentId: typeof experiment === "string" ? experiment : undefined,
                 }
                 const info = localAgentInfo(data.store, target)
                 const raw =
@@ -1295,19 +1333,20 @@ PART_MAPPING["tool"] = function ToolPartDisplay(props) {
                     : part.tool === "spawn_agent"
                       ? (input().agent_type ?? input().subagent_type)
                       : undefined
-                const agent =
-                  part.tool === "delegate_atom" ? "atom" : typeof raw === "string" && raw ? raw : (info?.type ?? "agent")
+                const agent = part.tool === "delegate_experiment"
+                  ? "experiment"
+                  : part.tool === "delegate_atom" ? "atom" : typeof raw === "string" && raw ? raw : (info?.type ?? "agent")
                 const title =
                   part.tool === "task" || part.tool === "spawn_agent"
                     ? taskTitle(input().description, input().name)
-                    : clean(info?.name, agent)
+                    : clean(info?.name, agent) ?? taskTitle(input().prompt)
                 return (
                   <SubagentSessionItem
                     agent={agent}
-                    title={title ?? target.atomId ?? target.agentId ?? i18n.t("ui.tool.agent.default")}
+                    title={title ?? i18n.t("ui.tool.agent.default")}
                     status={i18n.t("ui.tool.agent.status.failed")}
                     statusTone="error"
-                    sessionId={typeof sessionId === "string" ? sessionId : undefined}
+                    sessionId={target.sessionId ?? info?.sessionId}
                     tooltip={cleaned}
                   />
                 )
@@ -1425,6 +1464,67 @@ PART_MAPPING["reasoning"] = function ReasoningPartDisplay(props) {
   )
 }
 
+function CollabNotice(props: {
+  icon: "branch" | "bubble-5" | "clock"
+  agent?: string
+  title: string
+  time?: Date
+  badge?: string
+  attention?: boolean
+  body: JSX.Element
+}) {
+  const data = useData()
+  const i18n = useI18n()
+  const tint = () => props.agent ? data.agentColor(props.agent) : undefined
+  return (
+    <Collapsible class="collab-notice" defaultOpen={false}>
+      <Collapsible.Trigger style={{ "--agent-color": tint() }}>
+        <Icon name={props.icon} size="small" style={{ color: "var(--agent-color, currentColor)" }} />
+        <span data-slot="notice-title" title={props.title}>
+          {props.title}
+        </span>
+        <Show when={props.time}>
+          {(time) => (
+            <time data-slot="notice-time" datetime={time().toISOString()} title={time().toLocaleString(i18n.locale())}>
+              {time().toLocaleString(i18n.locale(), { dateStyle: "short", timeStyle: "short" })}
+            </time>
+          )}
+        </Show>
+        <Show when={props.badge}>
+          {(badge) => (
+            <span data-slot="notice-badge" data-attention={props.attention ? "" : undefined}>
+              {badge()}
+            </span>
+          )}
+        </Show>
+        <Collapsible.Arrow />
+      </Collapsible.Trigger>
+      <Collapsible.Content>
+        <div data-slot="notice-body" data-scrollable>
+          {props.body}
+        </div>
+      </Collapsible.Content>
+    </Collapsible>
+  )
+}
+
+PART_MAPPING["collab_instruction"] = function Instruction(props) {
+  const i18n = useI18n()
+  const part = props.part
+  if (part.type !== "collab_instruction") return null
+  const info = useAgentInfo(() => ({ agentId: part.sender ?? undefined }))
+  return (
+    <CollabNotice
+      icon="bubble-5"
+      agent={part.sender ? info().type : undefined}
+      title={i18n.t(part.sender ? "ui.collab.parent" : "ui.collab.human")}
+      badge={part.priority === "urgent" ? i18n.t("ui.collab.priority") : undefined}
+      attention={part.priority === "urgent"}
+      body={part.text}
+    />
+  )
+}
+
 PART_MAPPING["collab_return"] = function CollabReturnPartDisplay(props) {
   const i18n = useI18n()
   const part = () =>
@@ -1440,6 +1540,20 @@ PART_MAPPING["collab_return"] = function CollabReturnPartDisplay(props) {
       payload?: Record<string, unknown>
     }
 
+  if (part().kind === "child_attention" || part().kind === "child_milestone") {
+    const attention = () => part().kind === "child_attention"
+    const info = useAgentInfo(() => ({ agentId: part().childAgentId, sessionId: part().childSessionId }))
+    return (
+      <CollabNotice
+        icon="branch"
+        agent={info().type}
+        title={part().childName?.trim() || i18n.t("ui.tool.agent.default")}
+        badge={i18n.t(attention() ? "ui.collab.attention" : "ui.collab.milestone")}
+        attention={attention()}
+        body={part().body}
+      />
+    )
+  }
   const visible = () =>
     part().kind === "child_done" ||
     part().kind === "child_failed" ||
@@ -1454,21 +1568,15 @@ PART_MAPPING["collab_return"] = function CollabReturnPartDisplay(props) {
 
   if (part().kind === "scheduled_task_due") {
     const due = part().payload?.dueAt
-    const at = typeof due === "number" ? new Date(due).toLocaleString() : ""
+    const at = typeof due === "number" ? new Date(due) : undefined
     const value = part().payload?.prompt
-    const prompt = typeof value === "string" ? value : part().body
     return (
-      <div data-component="scheduled-task-due">
-        <div data-slot="scheduled-task-due-header">
-          <span data-slot="scheduled-task-due-label">{i18n.t("ui.scheduledTask.label")}</span>
-          <Show when={at}>
-            <span data-slot="scheduled-task-due-time">{at}</span>
-          </Show>
-        </div>
-        <div data-slot="scheduled-task-due-prompt">
-          <Markdown text={prompt} />
-        </div>
-      </div>
+      <CollabNotice
+        icon="clock"
+        title={i18n.t("ui.scheduledTask.label")}
+        time={at && Number.isFinite(at.getTime()) ? at : undefined}
+        body={<Markdown text={typeof value === "string" ? value : part().body} />}
+      />
     )
   }
 
@@ -1970,6 +2078,9 @@ function ToolLoadedFile(props: { text: string; animate?: boolean }) {
 function ToolTriggerRow(props: {
   title: string
   pending: boolean
+  chip?: string
+  tint?: string
+  attention?: boolean
   subtitle?: string
   args?: string[]
   action?: JSX.Element
@@ -1994,6 +2105,18 @@ function ToolTriggerRow(props: {
         <span data-slot="basic-tool-tool-title">
           <TextShimmer text={props.title} active={props.pending} />
         </span>
+        <Show when={props.chip}>
+          {(label) => (
+            <span
+              data-slot="collab-tool-chip"
+              data-attention={props.attention ? "" : undefined}
+              style={{ "--agent-color": props.tint }}
+              title={label()}
+            >
+              {label()}
+            </span>
+          )}
+        </Show>
         <Show when={detail()}>{(text) => <ToolText text={text()} animate={detailAnimate()} />}</Show>
       </div>
       <Show when={props.action}>{props.action}</Show>
@@ -2486,6 +2609,7 @@ const ResumeAgentTool = ToolRegistry.register({
         sessionId?: string
         atomId?: string
         expId?: string
+        exp_id?: string
       }
     const targetAgentId = () => {
       const fromInput = props.input.agent_id
@@ -2498,15 +2622,16 @@ const ResumeAgentTool = ToolRegistry.register({
       return typeof value === "string" ? value : undefined
     }
     const pending = createMemo(() => busy(props.status))
-    const delegate = () => props.tool === "delegate_atom"
+    const experiment = () => props.tool === "delegate_experiment"
+    const delegate = () => props.tool === "delegate_atom" || experiment()
     const info = useAgentInfo(
       () => ({
         agentId: targetAgentId(),
         sessionId: targetSessionId(),
         atomId: targetAtomId(),
-        experimentId: metadata().expId,
+        experimentId: metadata().expId ?? metadata().exp_id ?? props.input.exp_id,
       }),
-      () => (delegate() ? "atom" : undefined),
+      () => (experiment() ? "experiment" : delegate() ? "atom" : undefined),
     )
     const remote = () => {
       const status = props.metadata.status
@@ -2532,7 +2657,7 @@ const ResumeAgentTool = ToolRegistry.register({
       return "neutral" as const
     }
     const status = () => {
-      if (pending()) return i18n.t("ui.tool.agent.status.resume")
+      if (pending()) return i18n.t(experiment() ? "ui.collab.delegate" : "ui.tool.agent.status.resume")
       if (!delegate() && metadata().ok === false) return i18n.t("ui.tool.agent.status.failed")
       if (["completed", "done", "finished"].includes(remote() ?? "")) return i18n.t("ui.tool.agent.status.done")
       if (remote() === "failed") return i18n.t("ui.tool.agent.status.failed")
@@ -2548,10 +2673,11 @@ const ResumeAgentTool = ToolRegistry.register({
     return (
       <SubagentSessionItem
         agent={info().type}
-        title={info().name ?? targetAtomId() ?? targetAgentId() ?? i18n.t("ui.tool.agent.default")}
+        title={info().name ?? taskTitle(props.input.prompt) ?? i18n.t("ui.tool.agent.default")}
         status={status()}
         statusTone={statusTone()}
-        sessionId={targetSessionId()}
+        sessionId={info().sessionId ?? targetSessionId()}
+        tooltip={experiment() ? props.input.prompt : undefined}
         active={active()}
       />
     )
@@ -2561,6 +2687,7 @@ const ResumeAgentTool = ToolRegistry.register({
 ToolRegistry.register({
   name: "cancel_agent",
   render(props) {
+    const data = useData()
     const i18n = useI18n()
     const pending = createMemo(() => busy(props.status))
     const failed = createMemo(() => props.status === "completed" && props.metadata.ok === false)
@@ -2568,6 +2695,7 @@ ToolRegistry.register({
       const value = props.input.agent_id ?? props.metadata.agent_id
       return typeof value === "string" ? value : undefined
     }
+    const info = useAgentInfo(() => ({ agentId: id() }))
     const reason = createMemo(() => {
       if (failed() && props.output) return props.output
       const value = props.input.reason
@@ -2591,7 +2719,8 @@ ToolRegistry.register({
             <ToolTriggerRow
               title={title()}
               pending={pending()}
-              subtitle={id()}
+              chip={info().name}
+              tint={data.agentColor(info().type)}
               animate={props.reveal}
             />
           }
@@ -2620,6 +2749,87 @@ ToolRegistry.register({
   name: "delegate_atom",
   render: ResumeAgentTool.render,
 })
+
+ToolRegistry.register({
+  name: "delegate_experiment",
+  render: ResumeAgentTool.render,
+})
+
+function CoordinationTool(props: ToolProps & { error?: string }) {
+  const data = useData()
+  const i18n = useI18n()
+  const pending = () => busy(props.status)
+  const report = () => props.tool === "report_parent"
+  const id = () => {
+    const value = props.input.agent_id ?? props.metadata.agent_id
+    return typeof value === "string" ? value : undefined
+  }
+  const info = useAgentInfo(() => ({ agentId: id(), sessionId: props.metadata.session_id }))
+  const label = () => {
+    if (report()) {
+      if (props.input.kind === "attention") return i18n.t("ui.collab.attention")
+      if (props.input.kind === "milestone") return i18n.t("ui.collab.milestone")
+      return
+    }
+    return info().name ?? i18n.t("ui.tool.agent.default")
+  }
+  const text = () => typeof props.input.message === "string" ? props.input.message.trim() : undefined
+  const receipt = () => {
+    if (pending() || props.error) return
+    if (report()) return i18n.t(props.metadata.kind === "child_progress" ? "ui.collab.coalesced" : "ui.collab.reported")
+    if (props.tool === "pause_agent") return i18n.t(props.input.paused === false ? "ui.collab.released" : "ui.collab.hold")
+    if (props.metadata.delivery === "queued") return i18n.t("ui.collab.queued")
+  }
+  const trigger = (
+    <ToolTriggerRow
+      title={action(i18n, props.tool, props.input)}
+      pending={pending()}
+      chip={label()}
+      tint={report() ? undefined : data.agentColor(info().type)}
+      attention={props.input.priority === "urgent" || props.input.kind === "attention"}
+      subtitle={props.error ? i18n.t("ui.tool.agent.status.failed") : props.tool === "pause_agent" ? receipt() : undefined}
+      animate={props.reveal}
+    />
+  )
+  return (
+    <div data-component="collab-tool" data-error={props.error ? "" : undefined}>
+      <Show when={!props.hideDetails} fallback={<ToolCall variant="row" icon="task" trigger={trigger} status={props.status} />}>
+        <ToolCall
+          variant="panel"
+          icon="task"
+          trigger={trigger}
+          status={props.status}
+          animate={props.animate}
+          defaultOpen={props.defaultOpen}
+          springContent
+        >
+          <div data-component="agent-card">
+            <div data-slot="agent-card-meta">
+              <Show when={!report()}>{info().name ?? id()}</Show>
+              <Show when={receipt()}>{(value) => <span>{value()}</span>}</Show>
+              <Show when={data.navigateToSession && info().sessionId}>
+                {(session) => (
+                  <button type="button" data-slot="agent-card-open" onClick={() => data.navigateToSession?.(session())}>
+                    {i18n.t("ui.tool.agent.openSession")}
+                    <Icon name="square-arrow-top-right" size="small" />
+                  </button>
+                )}
+              </Show>
+            </div>
+            <Show when={props.error}>
+              {(error) => <div data-slot="agent-card-body" data-variant="error" data-scrollable>{error()}</div>}
+            </Show>
+            <Show when={text()}>
+              {(body) => <div data-slot="agent-card-body" data-scrollable>{body()}</div>}
+            </Show>
+          </div>
+        </ToolCall>
+      </Show>
+    </div>
+  )
+}
+
+for (const name of coordination) ToolRegistry.register({ name, render: CoordinationTool })
 
 function ShellToolRenderer(props: any) {
   const i18n = useI18n()

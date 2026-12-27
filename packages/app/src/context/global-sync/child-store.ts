@@ -1,4 +1,4 @@
-import { createRoot, getOwner, onCleanup, runWithOwner, type Owner } from "solid-js"
+import { createRoot, createSignal, getOwner, onCleanup, runWithOwner, type Owner } from "solid-js"
 import { createStore, type SetStoreFunction, type Store } from "solid-js/store"
 import { Persist, persisted } from "@/utils/persist"
 import type { VcsInfo } from "@opencode-ai/sdk/v2/client"
@@ -30,6 +30,7 @@ export function createChildStoreManager(input: {
   const pins = new Map<string, number>()
   const ownerPins = new WeakMap<object, Set<string>>()
   const disposers = new Map<string, () => void>()
+  const [revision, setRevision] = createSignal(0)
 
   const mark = (directory: string) => {
     if (!directory) return
@@ -99,6 +100,7 @@ export function createChildStoreManager(input: {
       disposers.delete(directory)
     }
     delete children[directory]
+    setRevision((value) => value + 1)
     input.onDispose(directory)
     return true
   }
@@ -168,6 +170,7 @@ export function createChildStoreManager(input: {
             session: [],
             sessionTotal: 0,
             session_status: {},
+            outbox: {},
             session_diff: {},
             todo: {},
             workflow: {},
@@ -209,6 +212,7 @@ export function createChildStoreManager(input: {
         })
 
       runWithOwner(input.owner, init)
+      setRevision((value) => value + 1)
     }
     mark(directory)
     const childStore = children[directory]
@@ -256,6 +260,11 @@ export function createChildStoreManager(input: {
     children,
     ensureChild,
     child,
+    // Observe existing stores without creating, pinning, or refreshing their lifetime.
+    peek(directory: string) {
+      revision()
+      return children[directory]?.[0]
+    },
     projectMeta,
     projectIcon,
     mark,

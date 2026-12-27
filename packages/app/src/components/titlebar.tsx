@@ -12,6 +12,7 @@ import { usePlatform } from "@/context/platform"
 import { useCommand } from "@/context/command"
 import { useLanguage } from "@/context/language"
 import { applyPath, backPath, forwardPath } from "./titlebar-history"
+import { SessionTabs } from "./session-tabs"
 
 type TauriDesktopWindow = {
   startDragging?: () => Promise<void>
@@ -151,6 +152,58 @@ export function Titlebar() {
 
     e.preventDefault()
     void win.toggleMaximize().catch(() => undefined)
+  }
+
+  if (web()) {
+    return (
+      <header
+        data-component="web-titlebar"
+        class="flex h-10 min-w-0 shrink-0 items-center gap-1 bg-background-base px-2"
+      >
+        <TooltipKeybind title={language.t("project.sessions.title")} keybind={command.keybind("sidebar.toggle")}>
+          <Button
+            variant="ghost"
+            class="size-8 shrink-0 rounded-md p-0"
+            classList={{
+              "bg-surface-raised-base": location.pathname === "/" || location.pathname.endsWith("/sessions"),
+            }}
+            data-action="project-sessions"
+            aria-label={language.t("project.sessions.title")}
+            onClick={() => command.trigger("sidebar.toggle")}
+          >
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor">
+              <path d="M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM14.5 11v7M11 14.5h7" />
+            </svg>
+          </Button>
+        </TooltipKeybind>
+        <div class="hidden lg:flex shrink-0 items-center">
+          <Tooltip value={language.t("common.goBack")}>
+            <IconButton
+              icon="chevron-left"
+              variant="ghost"
+              class="size-6"
+              disabled={!canBack()}
+              onClick={back}
+              aria-label={language.t("common.goBack")}
+            />
+          </Tooltip>
+          <Tooltip value={language.t("common.goForward")}>
+            <IconButton
+              icon="chevron-right"
+              variant="ghost"
+              class="size-6"
+              disabled={!canForward()}
+              onClick={forward}
+              aria-label={language.t("common.goForward")}
+            />
+          </Tooltip>
+        </div>
+        <SessionTabs />
+        <div id="opencode-titlebar-left" class="flex min-w-0 items-center empty:hidden" />
+        <div id="opencode-titlebar-center" class="flex shrink-0 items-center empty:hidden" />
+        <div id="opencode-titlebar-right" class="flex shrink-0 items-center gap-1 empty:hidden" />
+      </header>
+    )
   }
 
   return (

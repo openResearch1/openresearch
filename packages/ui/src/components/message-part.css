@@ -3,33 +3,82 @@
   width: 100%;
 }
 
-[data-component="scheduled-task-due"] {
-  width: 100%;
-  padding: 12px 14px;
+[data-component="collapsible"].collab-notice {
+  width: min(100%, 480px);
+  min-width: 0;
+  margin-block: 6px;
+  overflow: clip;
   border: 1px solid var(--border-weak-base);
-  border-radius: 8px;
-  background: var(--surface-raised-base);
+  background-color: var(--surface-inset-base);
 
-  [data-slot="scheduled-task-due-header"] {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    margin-bottom: 8px;
-  }
-
-  [data-slot="scheduled-task-due-label"] {
-    color: var(--text-strong);
-    font-weight: var(--font-weight-medium);
-  }
-
-  [data-slot="scheduled-task-due-time"] {
+  > [data-slot="collapsible-trigger"] {
+    height: 42px;
+    gap: 10px;
+    padding: 0 10px 0 14px;
+    cursor: pointer;
     color: var(--text-weak);
-    font-size: var(--font-size-small);
+    transition: background-color 0.15s ease;
+
+    &:hover {
+      background-color: var(--surface-raised-base-hover);
+    }
+
+    [data-slot="collapsible-arrow"] {
+      opacity: 1;
+    }
   }
 
-  [data-slot="scheduled-task-due-prompt"] {
+  [data-slot="notice-title"] {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    text-align: left;
+    color: var(--text-strong);
+    font-size: var(--font-size-base);
+  }
+
+  [data-slot="notice-time"] {
+    max-width: 55%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-weak);
+    font-size: var(--font-size-x-small, 12px);
+    font-weight: var(--font-weight-regular);
+    font-variant-numeric: tabular-nums;
+  }
+
+  [data-slot="notice-badge"] {
+    flex-shrink: 0;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: var(--font-size-x-small, 12px);
+    line-height: 16px;
+    color: var(--agent-color, var(--syntax-info));
+    background-color: color-mix(in oklab, currentColor 10%, transparent);
+
+    &[data-attention] {
+      color: var(--syntax-warning);
+    }
+  }
+
+  [data-slot="notice-body"] {
+    max-height: min(40vh, 320px);
+    overflow-y: auto;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border-weaker-base);
     color: var(--text-base);
+    font-size: var(--font-size-small);
+    line-height: var(--line-height-large);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+
+    [data-component="markdown"] {
+      white-space: normal;
+      font-size: inherit;
+    }
   }
 }
 
@@ -475,7 +524,8 @@
   }
 }
 
-[data-slot="shell-tool-chip"] {
+[data-slot="shell-tool-chip"],
+[data-slot="collab-tool-chip"] {
   display: inline-flex;
   align-items: center;
   flex-shrink: 0;
@@ -494,6 +544,46 @@
     border-color: color-mix(in oklab, var(--border-base) 80%, transparent);
     background-color: var(--surface-inset-strong);
     color: var(--text-strong);
+  }
+}
+
+[data-slot="collab-tool-chip"] {
+  display: block;
+  color: var(--agent-color, var(--text-weak));
+  border-color: color-mix(in oklab, currentColor 24%, transparent);
+  background-color: color-mix(in oklab, currentColor 8%, transparent);
+  max-width: min(38%, 26ch);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 16px;
+
+  &[data-attention] {
+    color: var(--agent-color, var(--syntax-warning));
+  }
+}
+
+[data-component="collab-tool"] {
+  min-width: 0;
+  width: 100%;
+
+  &[data-error] [data-slot="basic-tool-tool-subtitle"] {
+    color: var(--syntax-critical);
+  }
+
+  [data-slot="basic-tool-tool-subtitle"] {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  [data-slot="agent-card-meta"] {
+    overflow-wrap: anywhere;
+  }
+
+  [data-slot="agent-card-body"] {
+    max-height: min(40vh, 320px);
+    overflow: auto;
+    overflow-wrap: anywhere;
   }
 }
 

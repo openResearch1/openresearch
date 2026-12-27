@@ -1,4 +1,6 @@
 import { beforeAll, beforeEach, describe, expect, mock, test } from "bun:test"
+import { createStore } from "solid-js/store"
+import type { Outgoing } from "@/context/global-sync/outbox"
 import type { Prompt } from "@/context/prompt"
 
 let createPromptSubmit: typeof import("./submit").createPromptSubmit
@@ -16,6 +18,7 @@ const optimistic: Array<{
 }> = []
 const sentShell: string[] = []
 const sentPrompts: Array<{ serviceTier?: "default" | "priority" }> = []
+const [store, set] = createStore({ outbox: {} as Record<string, Outgoing[]> })
 const sentCommands: Array<{ serviceTier?: "default" | "priority" }> = []
 const syncedDirectories: string[] = []
 
@@ -64,6 +67,7 @@ beforeAll(async () => {
   mock.module("@solidjs/router", () => ({
     useNavigate: () => () => undefined,
     useParams: () => params,
+    useSearchParams: () => [{}],
   }))
 
   mock.module("@opencode-ai/sdk/v2/client", () => ({
@@ -105,18 +109,19 @@ beforeAll(async () => {
     }),
   }))
 
-  mock.module("@/context/prompt", () => ({
-    usePrompt: () => ({
-      current: () => promptValue(),
-      reset: () => undefined,
-      set: () => undefined,
-      context: {
-        add: () => undefined,
-        remove: () => undefined,
-        items: () => [],
-      },
-    }),
-  }))
+  const draft = {
+    current: () => promptValue(),
+    reset: () => undefined,
+    set: () => undefined,
+    context: {
+      add: () => undefined,
+      remove: () => undefined,
+      items: () => [],
+    },
+  }
+  mock.module("@/context/prompt", () => ({ usePrompt: () => ({ ...draft, capture: () => draft }) }))
+  const notes = { all: () => [], clear: () => undefined, replace: () => undefined }
+  mock.module("@/context/comments", () => ({ useComments: () => ({ capture: () => notes }) }))
 
   mock.module("@/context/layout", () => ({
     useLayout: () => ({
@@ -142,7 +147,7 @@ beforeAll(async () => {
 
   mock.module("@/context/sync", () => ({
     useSync: () => ({
-      data: { command: commands },
+      data: { command: commands, message: {}, outbox: store.outbox },
       session: {
         optimistic: {
           add: (value: {
@@ -158,7 +163,7 @@ beforeAll(async () => {
           remove: () => undefined,
         },
       },
-      set: () => undefined,
+      set,
     }),
   }))
 
@@ -195,6 +200,7 @@ beforeEach(() => {
   params = {}
   sentShell.length = 0
   sentPrompts.length = 0
+  set("outbox", "session-1", [])
   sentCommands.length = 0
   syncedDirectories.length = 0
   selected = "/repo/worktree-a"
@@ -205,14 +211,15 @@ beforeEach(() => {
   text = "ls"
 })
 
-const normal = () =>
+const normal = (run?: string) =>
   createPromptSubmit({
     info: () => ({ id: "session-1" }),
     imageAttachments: () => [],
     commentCount: () => 0,
     autoAccept: () => false,
     mode: () => "normal",
-    working: () => false,
+    working: () => !!run,
+    run: () => run,
     editor: () => undefined,
     queueScroll: () => undefined,
     promptLength: (value) => value.reduce((sum, part) => sum + ("content" in part ? part.content.length : 0), 0),
@@ -221,6 +228,24 @@ const normal = () =>
     setMode: () => undefined,
     setPopover: () => undefined,
   })
+
+test("steering previews appear in order before either request resolves", async () => {
+  params = { id: "session-1" }
+  const submit = normal("active")
+  text = "first"
+  const first = submit.handleSubmit(new Event("submit"))
+  text = "second"
+  const second = submit.handleSubmit(new Event("submit"), "urgent")
+  const items = store.outbox["session-1"]
+  expect(items.map((item) => item.parts[0])).toMatchObject([{ text: "first" }, { text: "second" }])
+  await Promise.all([first, second])
+  expect(sentPrompts).toMatchObject([
+    { sessionID: "session-1", messageID: items[0].message.id, steering: { runID: "active", priority: "normal" } },
+    { sessionID: "session-1", messageID: items[1].message.id, steering: { runID: "active", priority: "urgent" } },
+  ])
+  expect(store.outbox["session-1"]).toHaveLength(2)
+  expect(optimistic).toHaveLength(0)
+})
 
 describe("prompt submit worktree selection", () => {
   test("reads the latest worktree accessor value per submit", async () => {

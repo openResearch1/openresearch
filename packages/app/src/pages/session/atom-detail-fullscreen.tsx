@@ -1,5 +1,6 @@
-import { createEffect, createMemo, createSignal, on, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, on, onCleanup, Show } from "solid-js"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive } from "@/context/session-view"
 import { Portal } from "solid-js/web"
 import type { ResearchAtomsListResponse } from "@opencode-ai/sdk/v2"
 import { AtomDetailView } from "./atom-detail-view"
@@ -11,6 +12,9 @@ import { ExpDetailPanel } from "./exp-detail-panel"
 type Atom = ResearchAtomsListResponse["atoms"][number]
 type Relation = ResearchAtomsListResponse["relations"][number]
 type AtomKind = "fact" | "method" | "theorem" | "verification"
+
+let locks = 0
+let overflow = ""
 
 function computeInset(rect: { x: number; y: number; width: number; height: number }) {
   const top = (rect.y / window.innerHeight) * 100
@@ -46,6 +50,7 @@ export function AtomDetailFullscreen(props: {
   onClose: () => void
 }) {
   const sdk = useSDK()
+  const active = useSessionActive()
   const [selectedAtomId, setSelectedAtomId] = createSignal<string | null>(null)
   const [atomSessionId, setAtomSessionId] = createSignal<string | null>(null)
   const [chatOpen, setChatOpen] = createSignal(false)
@@ -82,37 +87,46 @@ export function AtomDetailFullscreen(props: {
 
   createEffect(
     on(
-      () => props.visible,
-      (visible) => {
+      () => [props.visible, active()] as const,
+      ([visible, enabled]) => {
         if (visible) {
           setHidden(false)
-          document.body.style.overflow = "hidden"
+          return
         }
+        if (!enabled) setHidden(true)
       },
     ),
   )
 
+  createEffect(() => {
+    if (!active() || hidden()) return
+    if (locks++ === 0) {
+      overflow = document.body.style.overflow
+      document.body.style.overflow = "hidden"
+    }
+    onCleanup(() => {
+      if (--locks === 0) document.body.style.overflow = overflow
+    })
+  })
+
   const handleTransitionEnd = (e: TransitionEvent) => {
     if (e.propertyName === "clip-path" && !props.visible) {
       setHidden(true)
-      document.body.style.overflow = ""
     }
   }
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape" && props.visible) {
+    if (active() && e.key === "Escape" && props.visible) {
       e.preventDefault()
       e.stopPropagation()
       props.onClose()
     }
   }
 
-  onMount(() => {
+  createEffect(() => {
+    if (!active() || !props.visible) return
     document.addEventListener("keydown", handleKeyDown, true)
-  })
-  onCleanup(() => {
-    document.removeEventListener("keydown", handleKeyDown, true)
-    document.body.style.overflow = ""
+    onCleanup(() => document.removeEventListener("keydown", handleKeyDown, true))
   })
 
   const collapsedInset = () => computeInset(props.originRect)
@@ -163,13 +177,15 @@ export function AtomDetailFullscreen(props: {
         }
       `}</style>
       <div
+        inert={!active() || !props.visible}
         onTransitionEnd={handleTransitionEnd}
         class="fixed inset-0 z-50 flex flex-col bg-background-base"
         style={{
           "clip-path": props.visible ? "inset(0)" : collapsedInset(),
           transition: "clip-path 300ms cubic-bezier(0.4, 0, 0.2, 1)",
-          visibility: hidden() ? "hidden" : "visible",
-          "pointer-events": props.visible ? "auto" : "none",
+          display: active() ? undefined : "none",
+          visibility: active() && !hidden() ? "visible" : "hidden",
+          "pointer-events": active() && props.visible ? "auto" : "none",
         }}
       >
         {/* Top bar */}
@@ -230,7 +246,9 @@ export function AtomDetailFullscreen(props: {
               <div
                 ref={(el) => {
                   chatRef = el
-                  const ro = new ResizeObserver(() => setChatWidth(el.offsetWidth))
+                  const ro = new ResizeObserver(() => {
+                    if (active() && el.offsetWidth > 0) setChatWidth(el.offsetWidth)
+                  })
                   ro.observe(el)
                   onCleanup(() => ro.disconnect())
                 }}
@@ -267,6 +285,7 @@ export function AtomDetailFullscreen(props: {
           {/* Center: Graph (flex layout, never squeezed) */}
           <div style={{ flex: "1", "min-width": "0", position: "relative" }}>
             <AtomDetailView
+              active={active() && props.visible}
               atoms={props.atoms}
               relations={props.relations}
               externalAtomIds={props.externalAtomIds}

@@ -27,6 +27,7 @@ import { useFile, type SelectedLineRange } from "@/context/file"
 import { useLanguage } from "@/context/language"
 import { useLayout } from "@/context/layout"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { useSync } from "@/context/sync"
 import { createFileTabListSync } from "@/pages/session/file-tab-scroll"
 import { FileTabContent } from "@/pages/session/file-tabs"
@@ -94,6 +95,8 @@ export function SessionSidePanel(props: {
   size: Sizing
 }) {
   const params = useParams()
+  const active = useSessionActive()
+  const scope = useSessionScope()
   const navigate = useNavigate()
   const layout = useLayout()
   const sdk = useSDK()
@@ -102,14 +105,24 @@ export function SessionSidePanel(props: {
   const language = useLanguage()
   const command = useCommand()
   const dialog = useDialog()
+  const show = (render: () => JSX.Element) => {
+    if (!active()) return
+    dialog.show(() => {
+      createEffect(() => {
+        if (!active()) dialog.close()
+      })
+      return render()
+    })
+  }
   const data = useData()
   const openSession = (id: string) => {
+    if (!active()) return
     if (data.navigateToSession) return data.navigateToSession(id)
     navigate(`/${base64Encode(sdk.directory)}/session/${id}`)
   }
 
   const isDesktop = createMediaQuery("(min-width: 768px)")
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => `${params.dir}${scope() ? "/" + scope() : ""}`)
   const tabs = createMemo(() => layout.tabs(sessionKey))
   const view = createMemo(() => layout.view(sessionKey))
 
@@ -142,6 +155,7 @@ export function SessionSidePanel(props: {
   let route: string | undefined
   let opened = false
   createEffect(() => {
+    if (!active()) return
     if (route !== params.id) {
       route = params.id
       opened = false
@@ -161,6 +175,7 @@ export function SessionSidePanel(props: {
   // Record the last main (non-atom, non-exp) session for this research project
   // so atom/exp sessions can use it as a fallback return target
   createEffect(() => {
+    if (!active()) return
     const rp = researchProject()
     const sessionId = params.id
     if (rp && sessionId && !isControllerSession() && !isAtomSession() && !isExpSession()) {
@@ -179,6 +194,7 @@ export function SessionSidePanel(props: {
   })
 
   const openAtomGraphSession = () => {
+    if (!active()) return
     const sessionId = atomGraphSessionId()
     if (!sessionId || !params.dir) return
     localStorage.setItem("atoms-tab-view-mode", "graph")
@@ -189,13 +205,14 @@ export function SessionSidePanel(props: {
   }
 
   const returnFromExperimentSession = () => {
+    if (!active()) return
     const sessionId = props.collabActivity.controller()?.session_id ?? atomGraphSessionId()
     if (sessionId) {
       openSession(sessionId)
       return
     }
     if (window.history.length > 1) {
-      window.history.back()
+      navigate(-1)
       return
     }
 
@@ -210,6 +227,7 @@ export function SessionSidePanel(props: {
   })
   let historyVersion = 0
   const refetchExperimentDiff = () => {
+    if (!active()) return
     const id = experimentSession()?.exp_id
     if (!id) return
     const current = ++historyVersion
@@ -217,11 +235,11 @@ export function SessionSidePanel(props: {
     void sdk.client.research.experiment
       .diff({ expId: id })
       .then((result) => {
-        if (current !== historyVersion || experimentSession()?.exp_id !== id) return
+        if (!active() || current !== historyVersion || experimentSession()?.exp_id !== id) return
         setHistory({ id, data: (result.data?.commits ?? []) as CommitDiff[], loading: false, error: undefined })
       })
       .catch((error) => {
-        if (current !== historyVersion || experimentSession()?.exp_id !== id) return
+        if (!active() || current !== historyVersion || experimentSession()?.exp_id !== id) return
         setHistory({ id, data: [], loading: false, error })
       })
   }
@@ -334,6 +352,7 @@ export function SessionSidePanel(props: {
   })
 
   const openTab = (value: string) => {
+    if (!active()) return
     if (value === "review" && params.id !== settledSessionId) return
     _openTab(value)
   }
@@ -410,10 +429,14 @@ export function SessionSidePanel(props: {
 
   // Refetch experiment diff when switching to the changes tab, and poll while active
   createEffect(() => {
+    if (!active() || !reviewOpen()) return
     if (activeTab() === "exp-history" && experimentSession()?.exp_id) {
       refetchExperimentDiff()
       const timer = setInterval(() => refetchExperimentDiff(), 5000)
-      onCleanup(() => clearInterval(timer))
+      onCleanup(() => {
+        clearInterval(timer)
+        historyVersion++
+      })
     }
   })
 
@@ -440,12 +463,14 @@ export function SessionSidePanel(props: {
   })
 
   const handleDragStart = (event: unknown) => {
+    if (!active()) return
     const id = getDraggableId(event)
     if (!id) return
     setStore("activeDraggable", id)
   }
 
   const handleDragOver = (event: DragEvent) => {
+    if (!active()) return
     const { draggable, droppable } = event
     if (!draggable || !droppable) return
 
@@ -680,9 +705,7 @@ export function SessionSidePanel(props: {
                               variant="ghost"
                               iconSize="large"
                               class="!rounded-md"
-                              onClick={() =>
-                                dialog.show(() => <DialogSelectFile mode="files" onOpenFile={showAllFiles} />)
-                              }
+                              onClick={() => show(() => <DialogSelectFile mode="files" onOpenFile={showAllFiles} />)}
                               aria-label={language.t("command.file.open")}
                             />
                           </TooltipKeybind>
@@ -710,11 +733,11 @@ export function SessionSidePanel(props: {
                     <Tabs.Content value="controller-agents" class="flex flex-col h-full overflow-hidden contain-strict">
                       <Show when={activeTab() === "controller-agents"}>
                         <ControllerAgentsTab
-                           activity={props.collabActivity}
-                           empty={language.t("session.controller.agents.empty")}
-                           showCompleted={language.t("session.collab.showCompleted")}
-                           hideCompleted={language.t("session.collab.hideCompleted")}
-                           onOpen={(agent) => openSession(agent.session_id)}
+                          activity={props.collabActivity}
+                          empty={language.t("session.controller.agents.empty")}
+                          showCompleted={language.t("session.collab.showCompleted")}
+                          hideCompleted={language.t("session.collab.hideCompleted")}
+                          onOpen={(agent) => openSession(agent.session_id)}
                         />
                       </Show>
                     </Tabs.Content>
@@ -744,7 +767,10 @@ export function SessionSidePanel(props: {
                     </Tabs.Content>
                   </Show>
 
-                  <Show when={isResearchProject() && !isAtomSession() && !isExpSession() ? researchProject() : null} keyed>
+                  <Show
+                    when={isResearchProject() && !isAtomSession() && !isExpSession() ? researchProject() : null}
+                    keyed
+                  >
                     {(project) => (
                       <>
                         <Tabs.Content value="atoms" class="flex flex-col h-full overflow-hidden contain-strict">
@@ -892,18 +918,20 @@ export function SessionSidePanel(props: {
                     {(tab) => <FileTabContent tab={tab} />}
                   </Show>
                 </Tabs>
-                <DragOverlay>
-                  <Show when={store.activeDraggable} keyed>
-                    {(tab) => {
-                      const path = createMemo(() => file.pathFromTab(tab))
-                      return (
-                        <div data-component="tabs-drag-preview">
-                          <Show when={path()}>{(p) => <FileVisual active path={p()} />}</Show>
-                        </div>
-                      )
-                    }}
-                  </Show>
-                </DragOverlay>
+                <Show when={active()}>
+                  <DragOverlay>
+                    <Show when={store.activeDraggable} keyed>
+                      {(tab) => {
+                        const path = createMemo(() => file.pathFromTab(tab))
+                        return (
+                          <div data-component="tabs-drag-preview">
+                            <Show when={path()}>{(p) => <FileVisual active path={p()} />}</Show>
+                          </div>
+                        )
+                      }}
+                    </Show>
+                  </DragOverlay>
+                </Show>
               </DragDropProvider>
             </div>
           </div>
@@ -983,7 +1011,7 @@ export function SessionSidePanel(props: {
                             class="size-5 rounded-md"
                             aria-label="Add Article"
                             onClick={() => {
-                              dialog.show(() => (
+                              show(() => (
                                 <DialogPathPicker
                                   title="Select Articles"
                                   mode="files"
@@ -991,6 +1019,7 @@ export function SessionSidePanel(props: {
                                   acceptExt={[".pdf"]}
                                   allowDirs
                                   validateSelection={async (paths: string[]) => {
+                                    if (!active()) return { valid: false }
                                     const rpId = researchProject()?.research_project_id
                                     if (!rpId) return { valid: false, error: "Research project not found" }
 
@@ -1030,6 +1059,7 @@ export function SessionSidePanel(props: {
                                     return { valid: true }
                                   }}
                                   onSelect={async (paths: string | string[]) => {
+                                    if (!active()) return
                                     const selectedPaths = Array.isArray(paths) ? paths : [paths]
                                     if (selectedPaths.length === 0) return
 
@@ -1041,6 +1071,7 @@ export function SessionSidePanel(props: {
                                     let errorCount = 0
                                     const articleIds: string[] = []
                                     for (const path of selectedPaths) {
+                                      if (!active()) return
                                       try {
                                         const res = await sdk.client.research.article.create({
                                           researchProjectId: rpId,
@@ -1055,9 +1086,11 @@ export function SessionSidePanel(props: {
                                     }
 
                                     // Refresh file tree to show new articles
+                                    if (!active()) return
                                     await file.tree.refresh("")
                                     // Also refresh the articles directory specifically
                                     await file.tree.refresh("articles")
+                                    if (!active()) return
 
                                     // Show result
                                     if (successCount > 0) {
@@ -1067,11 +1100,12 @@ export function SessionSidePanel(props: {
                                         variant: "success",
                                       })
                                       if (articleIds.length > 0) {
-                                        dialog.show(() => (
+                                        show(() => (
                                           <DialogArticleImport
                                             count={successCount}
                                             onSkip={() => {}}
                                             onParse={() => {
+                                              if (!active()) return
                                               const sessionID = mainSessionId()
                                               if (!sessionID) {
                                                 showToast({
@@ -1099,6 +1133,7 @@ export function SessionSidePanel(props: {
                                                   parts: [{ type: "text", text: prompt }],
                                                 })
                                                 .then(() => {
+                                                  if (!active()) return
                                                   showToast({
                                                     title: "Incremental Parse Started",
                                                     description: `Started parsing ${articleIds.length} article(s)`,
@@ -1106,6 +1141,7 @@ export function SessionSidePanel(props: {
                                                   })
                                                 })
                                                 .catch((error) => {
+                                                  if (!active()) return
                                                   console.error("Failed to start incremental parse:", error)
                                                   showToast({
                                                     title: "Parse Start Failed",
@@ -1130,7 +1166,7 @@ export function SessionSidePanel(props: {
                                     }
                                   }}
                                   onClose={() => {
-                                    dialog.close()
+                                    if (active()) dialog.close()
                                   }}
                                 />
                               ))

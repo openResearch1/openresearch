@@ -1,4 +1,4 @@
-import { createEffect, createMemo, Match, on, onCleanup, Switch } from "solid-js"
+import { createEffect, createMemo, Match, on, onCleanup, Show, Switch } from "solid-js"
 import { createStore } from "solid-js/store"
 import { Dynamic } from "solid-js/web"
 import { useParams } from "@solidjs/router"
@@ -17,6 +17,7 @@ import { selectionFromLines, useFile, type FileSelection, type SelectedLineRange
 import { useComments } from "@/context/comments"
 import { useLanguage } from "@/context/language"
 import { usePrompt } from "@/context/prompt"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { getSessionHandoff } from "@/pages/session/handoff"
 
 function FileCommentMenu(props: {
@@ -26,34 +27,39 @@ function FileCommentMenu(props: {
   onEdit: VoidFunction
   onDelete: VoidFunction
 }) {
+  const active = useSessionActive()
   return (
     <div onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}>
-      <DropdownMenu gutter={4} placement="bottom-end">
-        <DropdownMenu.Trigger
-          as={IconButton}
-          icon="dot-grid"
-          variant="ghost"
-          size="small"
-          class="size-6 rounded-md"
-          aria-label={props.moreLabel}
-        />
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content>
-            <DropdownMenu.Item onSelect={props.onEdit}>
-              <DropdownMenu.ItemLabel>{props.editLabel}</DropdownMenu.ItemLabel>
-            </DropdownMenu.Item>
-            <DropdownMenu.Item onSelect={props.onDelete}>
-              <DropdownMenu.ItemLabel>{props.deleteLabel}</DropdownMenu.ItemLabel>
-            </DropdownMenu.Item>
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu>
+      <Show when={active()}>
+        <DropdownMenu gutter={4} placement="bottom-end">
+          <DropdownMenu.Trigger
+            as={IconButton}
+            icon="dot-grid"
+            variant="ghost"
+            size="small"
+            class="size-6 rounded-md"
+            aria-label={props.moreLabel}
+          />
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content>
+              <DropdownMenu.Item onSelect={props.onEdit}>
+                <DropdownMenu.ItemLabel>{props.editLabel}</DropdownMenu.ItemLabel>
+              </DropdownMenu.Item>
+              <DropdownMenu.Item onSelect={props.onDelete}>
+                <DropdownMenu.ItemLabel>{props.deleteLabel}</DropdownMenu.ItemLabel>
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu>
+      </Show>
     </div>
   )
 }
 
 export function FileTabContent(props: { tab: string }) {
   const params = useParams()
+  const active = useSessionActive()
+  const scope = useSessionScope()
   const layout = useLayout()
   const file = useFile()
   const comments = useComments()
@@ -61,7 +67,7 @@ export function FileTabContent(props: { tab: string }) {
   const prompt = usePrompt()
   const fileComponent = useFileComponent()
 
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => `${params.dir}${scope() ? "/" + scope() : ""}`)
   const tabs = createMemo(() => layout.tabs(sessionKey))
   const view = createMemo(() => layout.view(sessionKey))
 
@@ -223,6 +229,7 @@ export function FileTabContent(props: { tab: string }) {
       if (target instanceof Node && current.contains(target)) return
 
       setTimeout(() => {
+        if (!active()) return
         if (!document.activeElement || !current.contains(document.activeElement)) {
           setNote("commenting", null)
         }
@@ -231,9 +238,10 @@ export function FileTabContent(props: { tab: string }) {
   })
 
   createEffect(() => {
-    if (typeof window === "undefined") return
+    if (!active() || typeof window === "undefined") return
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (!active()) return
       if (tabs().active() !== props.tab) return
       if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
       if (event.key.toLowerCase() !== "f") return
@@ -258,6 +266,7 @@ export function FileTabContent(props: { tab: string }) {
   )
 
   createEffect(() => {
+    if (!active()) return
     const focus = comments.focus()
     const p = path()
     if (!focus || !p) return
@@ -268,7 +277,10 @@ export function FileTabContent(props: { tab: string }) {
     if (!target) return
 
     commentsUi.note.openComment(target.id, target.selection, { cancelDraft: true })
-    requestAnimationFrame(() => comments.clearFocus())
+    const frame = requestAnimationFrame(() => {
+      if (active() && comments.focus() === focus) comments.clearFocus()
+    })
+    onCleanup(() => cancelAnimationFrame(frame))
   })
 
   const getCodeScroll = () => {
@@ -287,6 +299,7 @@ export function FileTabContent(props: { tab: string }) {
   }
 
   const queueScrollUpdate = (next: { x: number; y: number }) => {
+    if (!active()) return
     pending = next
     if (scrollFrame !== undefined) return
 
@@ -302,6 +315,7 @@ export function FileTabContent(props: { tab: string }) {
   }
 
   const handleCodeScroll = (event: Event) => {
+    if (!active()) return
     const el = scroll
     if (!el) return
 
@@ -331,7 +345,7 @@ export function FileTabContent(props: { tab: string }) {
 
   const restoreScroll = () => {
     const el = scroll
-    if (!el) return
+    if (!active() || !el || el.clientHeight <= 0) return
 
     const s = view().scroll(props.tab)
     if (!s) return
@@ -350,7 +364,7 @@ export function FileTabContent(props: { tab: string }) {
   }
 
   const queueRestore = () => {
-    if (restoreFrame !== undefined) return
+    if (!active() || restoreFrame !== undefined) return
 
     restoreFrame = requestAnimationFrame(() => {
       restoreFrame = undefined
@@ -359,6 +373,7 @@ export function FileTabContent(props: { tab: string }) {
   }
 
   const handleScroll = (event: Event & { currentTarget: HTMLDivElement }) => {
+    if (!active() || event.currentTarget.clientHeight <= 0) return
     if (codeScroll.length === 0) syncCodeScroll()
 
     queueScrollUpdate({
@@ -382,9 +397,9 @@ export function FileTabContent(props: { tab: string }) {
   createEffect(() => {
     const loaded = !!state()?.loaded
     const ready = file.ready()
-    const active = tabs().active() === props.tab
-    const restore = (loaded && !prev.loaded) || (ready && !prev.ready) || (active && loaded && !prev.active)
-    prev = { loaded, ready, active }
+    const visible = active() && tabs().active() === props.tab
+    const restore = (loaded && !prev.loaded) || (ready && !prev.ready) || (visible && loaded && !prev.active)
+    prev = { loaded, ready, active: visible }
     if (!restore) return
     queueRestore()
   })
@@ -439,6 +454,7 @@ export function FileTabContent(props: { tab: string }) {
           },
           onLoad: queueRestore,
           onError: (args: { kind: "image" | "audio" | "svg" }) => {
+            if (!active()) return
             if (args.kind !== "svg") return
             showToast({
               variant: "error",

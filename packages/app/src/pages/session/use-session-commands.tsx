@@ -1,4 +1,4 @@
-import { createMemo } from "solid-js"
+import { createEffect, createMemo, type JSX } from "solid-js"
 import { useNavigate, useParams } from "@solidjs/router"
 import { useCommand, type CommandOption } from "@/context/command"
 import { useDialog } from "@opencode-ai/ui/context/dialog"
@@ -9,6 +9,7 @@ import { useLocal } from "@/context/local"
 import { usePermission } from "@/context/permission"
 import { usePrompt } from "@/context/prompt"
 import { useSDK } from "@/context/sdk"
+import { useSessionActive, useSessionScope } from "@/context/session-view"
 import { useSync } from "@/context/sync"
 import { useTerminal } from "@/context/terminal"
 import { DialogSelectFile } from "@/components/dialog-select-file"
@@ -48,8 +49,19 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const layout = useLayout()
   const params = useParams()
   const navigate = useNavigate()
+  const active = useSessionActive()
+  const scope = useSessionScope()
+  const show = (render: () => JSX.Element) => {
+    if (!active()) return
+    dialog.show(() => {
+      createEffect(() => {
+        if (!active()) dialog.close()
+      })
+      return render()
+    })
+  }
 
-  const sessionKey = createMemo(() => `${params.dir}${params.id ? "/" + params.id : ""}`)
+  const sessionKey = createMemo(() => `${params.dir}${scope() ? "/" + scope() : ""}`)
   const tabs = createMemo(() => layout.tabs(sessionKey))
   const view = createMemo(() => layout.view(sessionKey))
   const info = createMemo(() => (params.id ? sync.session.get(params.id) : undefined))
@@ -122,7 +134,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       description: language.t("palette.search.placeholder"),
       keybind: "mod+p",
       slash: "open",
-      onSelect: () => dialog.show(() => <DialogSelectFile onOpenFile={showAllFiles} />),
+      onSelect: () => show(() => <DialogSelectFile onOpenFile={showAllFiles} />),
     }),
     fileCommand({
       id: "tab.close",
@@ -232,7 +244,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       description: language.t("command.model.choose.description"),
       keybind: "mod+'",
       slash: "model",
-      onSelect: () => dialog.show(() => <DialogSelectModel />),
+      onSelect: () => show(() => <DialogSelectModel />),
     }),
     mcpCommand({
       id: "mcp.toggle",
@@ -240,7 +252,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       description: language.t("command.mcp.toggle.description"),
       keybind: "mod+;",
       slash: "mcp",
-      onSelect: () => dialog.show(() => <DialogSelectMcp />),
+      onSelect: () => show(() => <DialogSelectMcp />),
     }),
     modelCommand({
       id: "model.variant.cycle",
@@ -309,6 +321,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         if (status()?.type !== "idle") {
           await sdk.client.session.abort({ sessionID }).catch(() => {})
         }
+        if (!active() || params.id !== sessionID) return
         const revert = info()?.revert?.messageID
         const users = promptMessages()
         const found = revert ? users.findIndex((message) => message.id === revert) : users.length
@@ -317,6 +330,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         const message = users[index - 1]
         if (!message) return
         await sdk.client.session.revert({ sessionID, messageID: message.id })
+        if (!active() || params.id !== sessionID) return
         const parts = sync.data.part[message.id]
         if (parts) {
           const restored = extractPromptFromParts(parts, { directory: sdk.directory })
@@ -342,11 +356,13 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         const nextMessage = users[index + 1]
         if (!nextMessage) {
           await sdk.client.session.unrevert({ sessionID })
+          if (!active() || params.id !== sessionID) return
           prompt.reset()
           setActiveMessage(users.at(-1))
           return
         }
         await sdk.client.session.revert({ sessionID, messageID: nextMessage.id })
+        if (!active() || params.id !== sessionID) return
         setActiveMessage(users[index])
       },
     }),
@@ -380,7 +396,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       description: language.t("command.session.fork.description"),
       slash: "fork",
       disabled: !params.id || visibleUserMessages().length === 0,
-      onSelect: () => dialog.show(() => <DialogFork />),
+      onSelect: () => show(() => <DialogFork />),
     }),
   ])
 
@@ -396,9 +412,11 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
         slash: "share",
         disabled: !params.id,
         onSelect: async () => {
-          if (!params.id) return
+          const id = params.id
+          if (!id) return
 
           const write = (value: string) => {
+            if (!active() || params.id !== id) return Promise.resolve(false)
             const body = typeof document === "undefined" ? undefined : document.body
             if (body) {
               const textarea = document.createElement("textarea")
@@ -424,6 +442,7 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
 
           const copy = async (url: string, existing: boolean) => {
             const ok = await write(url)
+            if (!active() || params.id !== id) return
             if (!ok) {
               showToast({
                 title: language.t("toast.session.share.copyFailed.title"),
@@ -448,9 +467,10 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
           }
 
           const url = await sdk.client.session
-            .share({ sessionID: params.id })
+            .share({ sessionID: id })
             .then((res) => res.data?.share?.url)
             .catch(() => undefined)
+          if (!active() || params.id !== id) return
           if (!url) {
             showToast({
               title: language.t("toast.session.share.failed.title"),
@@ -473,27 +493,32 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
           if (!params.id) return
           await sdk.client.session
             .unshare({ sessionID: params.id })
-            .then(() =>
-              showToast({
-                title: language.t("toast.session.unshare.success.title"),
-                description: language.t("toast.session.unshare.success.description"),
-                variant: "success",
-              }),
+            .then(
+              () =>
+                active() &&
+                showToast({
+                  title: language.t("toast.session.unshare.success.title"),
+                  description: language.t("toast.session.unshare.success.description"),
+                  variant: "success",
+                }),
             )
-            .catch(() =>
-              showToast({
-                title: language.t("toast.session.unshare.failed.title"),
-                description: language.t("toast.session.unshare.failed.description"),
-                variant: "error",
-              }),
+            .catch(
+              () =>
+                active() &&
+                showToast({
+                  title: language.t("toast.session.unshare.failed.title"),
+                  description: language.t("toast.session.unshare.failed.description"),
+                  variant: "error",
+                }),
             )
         },
       }),
     ]
   })
 
-  command.register("session", () =>
-    [
+  command.register(() => {
+    if (!active()) return []
+    return [
       sessionCommands(),
       fileCommands(),
       contextCommands(),
@@ -503,6 +528,13 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
       permissionCommands(),
       sessionActionCommands(),
       shareCommands(),
-    ].flatMap((x) => x),
-  )
+    ]
+      .flatMap((x) => x)
+      .map((option) => ({
+        ...option,
+        onSelect: (source) => {
+          if (active()) return option.onSelect?.(source)
+        },
+      }))
+  })
 }

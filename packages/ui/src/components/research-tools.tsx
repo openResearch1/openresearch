@@ -1,6 +1,7 @@
 import { createMemo, For, Show, type Component } from "solid-js"
 import stripAnsi from "strip-ansi"
 
+import { useData } from "../context/data"
 import { useI18n } from "../context/i18n"
 import { ToolCall } from "./basic-tool"
 import { Markdown } from "./markdown"
@@ -24,6 +25,7 @@ type Field = {
 
 type Item = {
   title: string
+  agent?: string
   subtitle?: string
   status?: string
   body?: string
@@ -234,8 +236,6 @@ function subtitle(props: ToolProps, parsed?: unknown) {
     case "project_runtime_resource_query":
     case "project_runtime_resource_upsert":
       return text(input.resourceKey) ?? text(input.remoteServerId)
-    case "list_children":
-      return text(meta.parentAgentId)
     case "article_query":
       return text(input.articleId) ?? (array(input.articleIds).length ? `${array(input.articleIds).length} articles` : undefined)
     case "article_status_update":
@@ -257,7 +257,7 @@ function subtitle(props: ToolProps, parsed?: unknown) {
     case "convert":
       return filename(input.filePath)
     case "read_agent_output":
-      return text(result.name) ?? text(input.agent_id)
+      return text(result.name)
   }
 }
 
@@ -592,9 +592,12 @@ function list(
     }
     if (props.tool === "list_children") {
       const count = typeof row.active_children === "number" ? row.active_children : 0
+      const type = text(row.subagent_type)
+      const name = text(row.name)
       return {
-        title: text(row.name) ?? text(row.agent_id) ?? `Agent ${index + 1}`,
-        subtitle: [text(row.subagent_type), text(row.agent_id), count > 0 ? active(count) : undefined]
+        title: name ?? text(row.agent_id) ?? `Agent ${index + 1}`,
+        agent: type === "research" && /^atom:/i.test(name ?? "") ? "atom" : type,
+        subtitle: [type, text(row.agent_id), count > 0 ? active(count) : undefined]
           .filter(Boolean)
           .join(" · "),
         status: text(row.status),
@@ -733,6 +736,7 @@ function tone(status: string | undefined) {
 
 const ResearchTool: Component<ToolProps> = (props) => {
   const i18n = useI18n()
+  const context = useData()
   const spec = () => SPECS[props.tool]!
   const parsed = createMemo(() => {
     if (props.tool === "convert") return
@@ -809,7 +813,11 @@ const ResearchTool: Component<ToolProps> = (props) => {
                     {(item) => (
                       <div data-slot="research-tool-item" data-rich={item.body ? "" : undefined}>
                         <div data-slot="research-tool-item-content">
-                          <span data-slot="research-tool-item-title" title={item.title}>
+                          <span
+                            data-slot="research-tool-item-title"
+                            title={item.title}
+                            style={{ color: item.agent ? context.agentColor(item.agent) : undefined }}
+                          >
                             {item.title}
                           </span>
                           <Show when={item.subtitle}>

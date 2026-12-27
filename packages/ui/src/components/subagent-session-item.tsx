@@ -3,21 +3,6 @@ import { createMemo, type JSX } from "solid-js"
 import { useData } from "../context/data"
 import { TextShimmer } from "./text-shimmer"
 
-const colors = ["blue", "violet", "cyan", "rose", "lime", "orange"] as const
-
-function color(agent: string) {
-  const name = agent.toLowerCase()
-  if (name === "atom") return "atom"
-  if (name.startsWith("experiment") || name.startsWith("project_runtime")) return "experiment"
-  if (name === "explore" || name.includes("search")) return "explore"
-  if (name === "general") return "general"
-  if (name === "build" || name.includes("commit") || name.includes("code")) return "build"
-  if (name === "plan" || name.includes("review")) return "plan"
-  if (name.startsWith("research") || name.startsWith("deep_research") || name.includes("evidence")) return "research"
-  const hash = [...name].reduce((sum, char) => (sum * 31 + char.charCodeAt(0)) >>> 0, 0)
-  return colors[hash % colors.length]
-}
-
 function tone(status: string) {
   const value = status.toLowerCase()
   if (value === "done" || value === "completed") return "success"
@@ -71,7 +56,7 @@ export function SubagentSessionItem(props: {
 
   const content = (): JSX.Element => (
     <>
-      <span data-slot="subagent-session-agent" data-tone={color(props.agent)}>
+      <span data-slot="subagent-session-agent" style={{ color: data.agentColor(props.agent) }}>
         {label(props.agent)}
       </span>
       <span data-slot="subagent-session-title">{props.title}</span>

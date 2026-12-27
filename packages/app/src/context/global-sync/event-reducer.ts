@@ -14,7 +14,8 @@ import type {
 } from "@opencode-ai/sdk/v2/client"
 import type { State, VcsCache } from "./types"
 import { trimSessions } from "./session-trim"
-import { dropSessionCaches } from "./session-cache"
+import { confirm } from "./outbox"
+import { type createSessionCache, dropSessionCaches, preserveSessions } from "./session-cache"
 import * as MessageOrder from "@/utils/message"
 
 export function applyGlobalEvent(input: {
@@ -72,8 +73,9 @@ export function cleanupDroppedSessionCaches(
   next: Session[],
   setSessionTodo?: (sessionID: string, todos: Todo[] | undefined) => void,
   setSessionWorkflow?: (sessionID: string, workflow: WorkflowMetadata | undefined) => void,
+  preserve: Iterable<string> = [],
 ) {
-  const keep = new Set(next.map((item) => item.id))
+  const keep = new Set([...next.map((item) => item.id), ...preserve])
   const stale = [
     ...Object.keys(store.message),
     ...Object.keys(store.session_diff),
@@ -86,7 +88,7 @@ export function cleanupDroppedSessionCaches(
       .map((parts) => parts?.find((part) => !!part?.sessionID)?.sessionID)
       .filter((sessionID): sessionID is string => !!sessionID),
   ].filter((sessionID, index, list) => !keep.has(sessionID) && list.indexOf(sessionID) === index)
-  if (stale.length === 0) return
+  if (stale.length === 0) return stale
   for (const sessionID of stale) {
     setSessionTodo?.(sessionID, undefined)
     setSessionWorkflow?.(sessionID, undefined)
@@ -96,6 +98,7 @@ export function cleanupDroppedSessionCaches(
       dropSessionCaches(draft, stale)
     }),
   )
+  return stale
 }
 
 export function applyDirectoryEvent(input: {
@@ -108,6 +111,8 @@ export function applyDirectoryEvent(input: {
   vcsCache?: VcsCache
   setSessionTodo?: (sessionID: string, todos: Todo[] | undefined) => void
   setSessionWorkflow?: (sessionID: string, workflow: WorkflowMetadata | undefined) => void
+  preserve?: Iterable<string>
+  cache?: ReturnType<typeof createSessionCache>
 }) {
   const event = input.event
   switch (event.type) {
@@ -124,9 +129,21 @@ export function applyDirectoryEvent(input: {
       }
       const next = input.store.session.slice()
       next.splice(result.index, 0, info)
-      const trimmed = trimSessions(next, { limit: input.store.limit, permission: input.store.permission })
+      const trimmed = preserveSessions(
+        trimSessions(next, { limit: input.store.limit, permission: input.store.permission }),
+        next,
+        input.preserve,
+      )
       input.setStore("session", reconcile(trimmed, { key: "id" }))
-      cleanupDroppedSessionCaches(input.store, input.setStore, trimmed, input.setSessionTodo, input.setSessionWorkflow)
+      const dropped = cleanupDroppedSessionCaches(
+        input.store,
+        input.setStore,
+        trimmed,
+        input.setSessionTodo,
+        input.setSessionWorkflow,
+        input.preserve,
+      )
+      input.cache?.clear(input.directory, dropped)
       if (!info.parentID && !info.collabPeer) input.setStore("sessionTotal", (value) => value + 1)
       break
     }
@@ -134,6 +151,7 @@ export function applyDirectoryEvent(input: {
       const info = (event.properties as { info: Session }).info
       const result = Binary.search(input.store.session, info.id, (s) => s.id)
       if (info.time.archived) {
+        input.cache?.clear(input.directory, [info.id])
         if (result.found) {
           input.setStore(
             "session",
@@ -153,13 +171,26 @@ export function applyDirectoryEvent(input: {
       }
       const next = input.store.session.slice()
       next.splice(result.index, 0, info)
-      const trimmed = trimSessions(next, { limit: input.store.limit, permission: input.store.permission })
+      const trimmed = preserveSessions(
+        trimSessions(next, { limit: input.store.limit, permission: input.store.permission }),
+        next,
+        input.preserve,
+      )
       input.setStore("session", reconcile(trimmed, { key: "id" }))
-      cleanupDroppedSessionCaches(input.store, input.setStore, trimmed, input.setSessionTodo, input.setSessionWorkflow)
+      const dropped = cleanupDroppedSessionCaches(
+        input.store,
+        input.setStore,
+        trimmed,
+        input.setSessionTodo,
+        input.setSessionWorkflow,
+        input.preserve,
+      )
+      input.cache?.clear(input.directory, dropped)
       break
     }
     case "session.deleted": {
       const info = (event.properties as { info: Session }).info
+      input.cache?.clear(input.directory, [info.id])
       const result = Binary.search(input.store.session, info.id, (s) => s.id)
       if (result.found) {
         input.setStore(
@@ -199,11 +230,8 @@ export function applyDirectoryEvent(input: {
     case "message.updated": {
       const info = (event.properties as { info: Message }).info
       const messages = input.store.message[info.sessionID]
-      if (!messages) {
-        input.setStore("message", info.sessionID, [info])
-        break
-      }
-      input.setStore("message", info.sessionID, reconcile(MessageOrder.upsert(messages, info), { key: "id" }))
+      input.setStore("message", info.sessionID, reconcile(MessageOrder.upsert(messages ?? [], info), { key: "id" }))
+      if (info.role === "user") confirm(input.store, input.setStore, info.sessionID, info.id)
       break
     }
     case "message.removed": {
@@ -225,6 +253,7 @@ export function applyDirectoryEvent(input: {
       const parts = input.store.part[part.messageID]
       if (!parts) {
         input.setStore("part", part.messageID, [part])
+        confirm(input.store, input.setStore, part.sessionID, part.messageID)
         break
       }
       const result = Binary.search(parts, part.id, (p) => p.id)
@@ -239,6 +268,7 @@ export function applyDirectoryEvent(input: {
           draft.splice(result.index, 0, part)
         }),
       )
+      confirm(input.store, input.setStore, part.sessionID, part.messageID)
       break
     }
     case "message.part.removed": {

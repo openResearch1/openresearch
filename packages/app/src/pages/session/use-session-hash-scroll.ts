@@ -1,8 +1,123 @@
 import type { UserMessage } from "@opencode-ai/sdk/v2"
-import { createEffect, createMemo, onCleanup, onMount } from "solid-js"
+import { createAutoScroll } from "@opencode-ai/ui/hooks"
+import { useLocation, useNavigate } from "@solidjs/router"
+import { createEffect, createMemo, createRoot, getOwner, on, onCleanup } from "solid-js"
+import { createStore } from "solid-js/store"
+import { useSessionActive } from "@/context/session-view"
 import { messageIdFromHash } from "./message-id-from-hash"
 
 export { messageIdFromHash } from "./message-id-from-hash"
+
+export function createSessionScroll(input: { active: () => boolean; key: () => string }) {
+  const [state, setState] = createStore({
+    root: undefined as HTMLDivElement | undefined,
+    content: undefined as HTMLElement | undefined,
+    ready: false,
+    scrolled: false,
+  })
+  let controller: ReturnType<typeof createAutoScroll> | undefined
+  let snapshot: { key: string; y: number; height: number; anchor?: HTMLElement; offset: number } | undefined
+
+  createEffect(
+    on([input.active, input.key, () => state.root], ([active, key, root]) => {
+      setState("ready", false)
+      if (!active || !root) return
+      if (snapshot?.key !== key) {
+        snapshot = undefined
+        setState("scrolled", false)
+      }
+
+      const owner = getOwner()
+      let dispose: (() => void) | undefined
+      let frame: number | undefined
+      const capture = () => {
+        if (!state.ready || root.clientHeight <= 0) return
+        const top = root.getBoundingClientRect().top
+        const anchor = state.scrolled
+          ? Array.from(root.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+              (el) => el.getBoundingClientRect().bottom > top,
+            )
+          : undefined
+        snapshot = {
+          key,
+          y: root.scrollTop,
+          height: root.scrollHeight,
+          anchor,
+          offset: anchor ? anchor.getBoundingClientRect().top - top : 0,
+        }
+      }
+      const scroll = () => {
+        if (input.active()) capture()
+      }
+      const attach = () => {
+        if (controller || !input.active()) return
+        if (root.clientHeight <= 0) {
+          if (frame !== undefined) return
+          frame = requestAnimationFrame(() => {
+            frame = undefined
+            if (root.clientHeight > 0) attach()
+          })
+          return
+        }
+        const top =
+          !snapshot || !state.scrolled
+            ? 0
+            : snapshot.anchor && root.contains(snapshot.anchor)
+              ? root.scrollTop +
+                snapshot.anchor.getBoundingClientRect().top -
+                root.getBoundingClientRect().top -
+                snapshot.offset
+              : snapshot.y + snapshot.height - root.scrollHeight
+        // Restore before the revealed view's first paint, cancelling any native smooth scroll.
+        root.scrollTo({
+          top: Math.max(-Math.max(0, root.scrollHeight - root.clientHeight), Math.min(0, top)),
+          behavior: "instant",
+        })
+
+        // The UI hook owns observers, settling timers, and animation loops.
+        // Dispose that entire lifetime while hidden, not just its DOM refs.
+        createRoot((stop) => {
+          dispose = stop
+          const next = createAutoScroll({ working: () => true, overflowAnchor: "dynamic" })
+          controller = next
+          next.scrollRef(root)
+          if (state.scrolled) next.pause()
+          createEffect(() => next.contentRef(state.content))
+          createEffect(() => setState("scrolled", next.userScrolled()))
+        }, owner)
+        setState("ready", true)
+        capture()
+      }
+      const observer = new ResizeObserver(attach)
+      observer.observe(root)
+      root.addEventListener("scroll", scroll)
+      attach()
+      onCleanup(() => {
+        // display:none may already have cleared geometry; retain the last visible sample.
+        capture()
+        if (frame !== undefined) cancelAnimationFrame(frame)
+        observer.disconnect()
+        root.removeEventListener("scroll", scroll)
+        dispose?.()
+        controller = undefined
+      })
+    }),
+  )
+
+  const current = () => (input.active() && state.ready ? controller : undefined)
+  return {
+    ready: () => input.active() && state.ready,
+    userScrolled: () => state.scrolled,
+    scrollRef: (el: HTMLDivElement | undefined) => setState("root", el),
+    contentRef: (el: HTMLElement | undefined) => setState("content", el),
+    pause: () => current()?.pause(),
+    snapToBottom: () => current()?.snapToBottom(),
+    smoothScrollToBottom: () => current()?.smoothScrollToBottom(),
+    handleScroll: () => current()?.handleScroll(),
+    handleInteraction: () => current()?.handleInteraction(),
+    preserve: (el: HTMLElement) => current()?.preserve(el),
+  }
+}
 
 export const useSessionHashScroll = (input: {
   sessionKey: () => string
@@ -21,23 +136,56 @@ export const useSessionHashScroll = (input: {
   scheduleScrollState: (el: HTMLDivElement) => void
   consumePendingMessage: (key: string) => string | undefined
 }) => {
+  const active = useSessionActive()
+  const location = useLocation()
+  const navigate = useNavigate()
   const visibleUserMessages = createMemo(() => input.visibleUserMessages())
   const messageById = createMemo(() => new Map(visibleUserMessages().map((m) => [m.id, m])))
   const messageIndex = createMemo(() => new Map(visibleUserMessages().map((m, i) => [m.id, i])))
   let pendingKey = ""
+  let applied = ""
+  const frames = new Set<number>()
+  const schedule = (fn: () => void) => {
+    const key = input.sessionKey()
+    const frame = requestAnimationFrame(() => {
+      frames.delete(frame)
+      if (!active() || key !== input.sessionKey()) return
+      fn()
+    })
+    frames.add(frame)
+  }
+
+  createEffect(() => {
+    active()
+    input.sessionKey()
+    onCleanup(() => {
+      frames.forEach(cancelAnimationFrame)
+      frames.clear()
+    })
+  })
+
+  // Retained views namespace DOM IDs so the outer router cannot scroll a message globally.
+  // Public message hashes remain stable and are resolved only inside this viewport.
+  const element = (id: string) =>
+    input.scroller()?.querySelector<HTMLElement>(`[data-message-anchor="${CSS.escape(id)}"], #${CSS.escape(id)}`)
 
   const clearMessageHash = () => {
-    if (!window.location.hash) return
-    window.history.replaceState(null, "", window.location.pathname + window.location.search)
+    if (!active() || !location.hash) return
+    applied = input.sessionKey()
+    navigate(location.pathname + location.search, { replace: true, scroll: false })
   }
 
   const updateHash = (id: string) => {
-    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#${input.anchor(id)}`)
+    if (!active()) return
+    const hash = `#${input.anchor(id)}`
+    applied = `${input.sessionKey()}${hash}`
+    if (location.hash === hash) return
+    navigate(`${location.pathname}${location.search}${hash}`, { replace: true, scroll: false })
   }
 
   const scrollToElement = (el: HTMLElement, behavior: ScrollBehavior) => {
     const root = input.scroller()
-    if (!root) return false
+    if (!active() || !root || root.clientHeight <= 0) return false
 
     const a = el.getBoundingClientRect()
     const b = root.getBoundingClientRect()
@@ -50,17 +198,18 @@ export const useSessionHashScroll = (input: {
   }
 
   const scrollToMessage = (message: UserMessage, behavior: ScrollBehavior = "smooth") => {
+    if (!active()) return
     if (input.currentMessageId() !== message.id) input.setActiveMessage(message)
 
     const index = messageIndex().get(message.id) ?? -1
     if (index !== -1 && index < input.turnStart()) {
       input.setTurnStart(index)
 
-      requestAnimationFrame(() => {
-        const el = document.getElementById(input.anchor(message.id))
+      schedule(() => {
+        const el = element(input.anchor(message.id))
         if (!el) {
-          requestAnimationFrame(() => {
-            const next = document.getElementById(input.anchor(message.id))
+          schedule(() => {
+            const next = element(input.anchor(message.id))
             if (!next) return
             scrollToElement(next, behavior)
           })
@@ -73,11 +222,11 @@ export const useSessionHashScroll = (input: {
       return
     }
 
-    const el = document.getElementById(input.anchor(message.id))
+    const el = element(input.anchor(message.id))
     if (!el) {
       updateHash(message.id)
-      requestAnimationFrame(() => {
-        const next = document.getElementById(input.anchor(message.id))
+      schedule(() => {
+        const next = element(input.anchor(message.id))
         if (!next) return
         if (!scrollToElement(next, behavior)) return
       })
@@ -88,8 +237,8 @@ export const useSessionHashScroll = (input: {
       return
     }
 
-    requestAnimationFrame(() => {
-      const next = document.getElementById(input.anchor(message.id))
+    schedule(() => {
+      const next = element(input.anchor(message.id))
       if (!next) return
       if (!scrollToElement(next, behavior)) return
     })
@@ -97,7 +246,8 @@ export const useSessionHashScroll = (input: {
   }
 
   const applyHash = (behavior: ScrollBehavior) => {
-    const hash = window.location.hash.slice(1)
+    if (!active()) return
+    const hash = location.hash.slice(1)
     if (!hash) {
       input.autoScroll.snapToBottom()
       const el = input.scroller()
@@ -116,7 +266,7 @@ export const useSessionHashScroll = (input: {
       return
     }
 
-    const target = document.getElementById(hash)
+    const target = element(hash)
     if (target) {
       input.autoScroll.pause()
       scrollToElement(target, behavior)
@@ -128,27 +278,21 @@ export const useSessionHashScroll = (input: {
     if (el) input.scheduleScrollState(el)
   }
 
-  onMount(() => {
-    if (typeof window !== "undefined" && "scrollRestoration" in window.history) {
-      window.history.scrollRestoration = "manual"
-    }
-
-    const handler = () => {
-      if (!input.sessionID() || !input.messagesReady()) return
-      requestAnimationFrame(() => applyHash("auto"))
-    }
-
-    window.addEventListener("hashchange", handler)
-    onCleanup(() => window.removeEventListener("hashchange", handler))
+  createEffect(() => {
+    if (!active() || !input.sessionID() || !input.messagesReady()) return
+    const key = `${input.sessionKey()}${location.hash}`
+    // Reactivation alone must not replace a kept-alive view's scroll position.
+    if (applied === key) return
+    schedule(() => {
+      if (!input.messagesReady()) return
+      if (key !== `${input.sessionKey()}${location.hash}`) return
+      applied = key
+      applyHash("auto")
+    })
   })
 
   createEffect(() => {
-    if (!input.sessionID() || !input.messagesReady()) return
-    requestAnimationFrame(() => applyHash("auto"))
-  })
-
-  createEffect(() => {
-    if (!input.sessionID() || !input.messagesReady()) return
+    if (!active() || !input.sessionID() || !input.messagesReady()) return
 
     visibleUserMessages()
     input.turnStart()
@@ -172,9 +316,11 @@ export const useSessionHashScroll = (input: {
     const msg = messageById().get(targetId)
     if (!msg) return
 
-    if (input.pendingMessage() === targetId) input.setPendingMessage(undefined)
     input.autoScroll.pause()
-    requestAnimationFrame(() => scrollToMessage(msg, "auto"))
+    schedule(() => {
+      if (input.pendingMessage() === targetId) input.setPendingMessage(undefined)
+      scrollToMessage(msg, "auto")
+    })
   })
 
   return {

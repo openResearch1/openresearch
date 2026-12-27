@@ -1,5 +1,6 @@
 import { For, Index, Suspense, createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX } from "solid-js"
 import { useSessionID } from "@/context/session-id"
+import { useSessionView } from "@/context/session-view"
 import { Button } from "@opencode-ai/ui/button"
 import { FileIcon } from "@opencode-ai/ui/file-icon"
 import { Icon } from "@opencode-ai/ui/icon"
@@ -15,6 +16,7 @@ import { useSettings } from "@/context/settings"
 import { useSync } from "@/context/sync"
 import { parseCommentNote, readCommentMetadata } from "@/utils/comment-note"
 import { SessionTimelineHeader } from "@/pages/session/session-timeline-header"
+import { createTurns, Delivery } from "./steering"
 
 type MessageComment = {
   path: string
@@ -113,6 +115,7 @@ export function MessageTimeline(props: {
   let touchGesture: number | undefined
 
   const params = useSessionID()
+  const view = useSessionView()
   const sync = useSync()
   const settings = useSettings()
   const language = useLanguage()
@@ -140,7 +143,12 @@ export function MessageTimeline(props: {
   )
   const sessionStatus = createMemo(() => sync.data.session_status[sessionID() ?? ""]?.type ?? "idle")
   const order = createMemo(
-    () => new Map(sessionMessages().filter((message) => message.role === "user").map((message, index) => [message.id, index])),
+    () =>
+      new Map(
+        sessionMessages()
+          .filter((message) => message.role === "user")
+          .map((message, index) => [message.id, index]),
+      ),
   )
   const activeMessageID = createMemo(() => {
     const messages = sessionMessages()
@@ -182,7 +190,7 @@ export function MessageTimeline(props: {
     config: stageCfg,
     onReady: props.onStagingReady,
   })
-  const rendered = createMemo(() => staging.messages().map((message) => message.id))
+  const turns = createTurns(() => sessionID() ?? "", staging.messages)
   createEffect(() => props.onStagingChange(!staging.ready()))
   onCleanup(() => props.onStagingChange(false))
 
@@ -323,8 +331,10 @@ export function MessageTimeline(props: {
                   </Button>
                 </div>
               </Show>
-              <For each={rendered()}>
-                {(messageID) => {
+              <For each={turns.keys()}>
+                {(key) => {
+                  const id = createMemo(() => turns.id(key))
+                  const preview = createMemo(() => turns.preview(key))
                   // Capture at creation time: animate only messages added after the
                   // timeline finishes its initial backfill staging, plus the first
                   // turn while a brand new session is still using its default title.
@@ -333,15 +343,17 @@ export function MessageTimeline(props: {
                     (defaultTitle() &&
                       sessionStatus() !== "idle" &&
                       props.renderedUserMessages.length === 1 &&
-                      messageID === props.renderedUserMessages[0]?.id)
-                  const active = createMemo(() => activeMessageID() === messageID)
+                      id() === props.renderedUserMessages[0]?.id)
+                  const active = createMemo(() =>
+                    turns.steering(key) ? pending()?.parentID === id() : activeMessageID() === id(),
+                  )
                   const queued = createMemo(() => {
-                    if (active()) return false
+                    if (active() || turns.steering(key)) return false
                     const activeID = activeMessageID()
-                    if (activeID) return (order().get(messageID) ?? -1) > (order().get(activeID) ?? -1)
+                    if (activeID) return (order().get(id()) ?? -1) > (order().get(activeID) ?? -1)
                     return false
                   })
-                  const comments = createMemo(() => messageComments(sync.data.part[messageID] ?? []), [], {
+                  const comments = createMemo(() => messageComments(preview()?.parts ?? sync.data.part[id()] ?? []), [], {
                     equals: (a, b) => {
                       if (a.length !== b.length) return false
                       return a.every((x, i) => x.path === b[i].path && x.comment === b[i].comment)
@@ -350,11 +362,16 @@ export function MessageTimeline(props: {
                   const commentCount = createMemo(() => comments().length)
                   return (
                     <div
-                      id={props.anchor(messageID)}
-                      data-message-id={messageID}
+                      id={view ? `${view.id}-${props.anchor(id())}` : props.anchor(id())}
+                      data-message-anchor={props.anchor(id())}
+                      data-message-id={id()}
                       ref={(el) => {
-                        props.onRegisterMessage(el, messageID)
-                        onCleanup(() => props.onUnregisterMessage(messageID))
+                        createEffect(
+                          on(id, (messageID) => {
+                            props.onRegisterMessage(el, messageID)
+                            onCleanup(() => props.onUnregisterMessage(messageID))
+                          }),
+                        )
                       }}
                       class="min-w-0 w-full max-w-full"
                     >
@@ -396,7 +413,8 @@ export function MessageTimeline(props: {
                       </Show>
                       <SessionTurn
                         sessionID={sessionID() ?? ""}
-                        messageID={messageID}
+                        messageID={id()}
+                        preview={preview()}
                         active={active()}
                         queued={queued()}
                         animate={isNew || active()}
@@ -409,6 +427,7 @@ export function MessageTimeline(props: {
                           container: props.remote ? "w-full px-4" : "w-full px-4 md:px-5",
                         }}
                       />
+                      <Show when={preview()}>{(item) => <Delivery item={item()} />}</Show>
                     </div>
                   )
                 }}

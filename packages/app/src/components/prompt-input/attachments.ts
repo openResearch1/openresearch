@@ -1,7 +1,8 @@
-import { onCleanup, onMount } from "solid-js"
+import { createEffect, onCleanup, onMount } from "solid-js"
 import { showToast } from "@opencode-ai/ui/toast"
 import { usePrompt, type ContentPart, type ImageAttachmentPart } from "@/context/prompt"
 import { useLanguage } from "@/context/language"
+import { useSessionActive } from "@/context/session-view"
 import { uuid } from "@/utils/uuid"
 import { getCursorPosition } from "./editor-dom"
 
@@ -34,26 +35,29 @@ type PromptAttachmentsInput = {
 export function createPromptAttachments(input: PromptAttachmentsInput) {
   const prompt = usePrompt()
   const language = useLanguage()
+  const active = useSessionActive()
 
   const addImageAttachment = async (file: File) => {
+    if (!active()) return
     if (!ACCEPTED_FILE_TYPES.includes(file.type)) return
 
-    const reader = new FileReader()
-    reader.onload = () => {
-      const editor = input.editor()
-      if (!editor) return
-      const dataUrl = reader.result as string
-      const attachment: ImageAttachmentPart = {
-        type: "image",
-        id: uuid(),
-        filename: file.name,
-        mime: file.type,
-        dataUrl,
-      }
-      const cursorPosition = prompt.cursor() ?? getCursorPosition(editor)
-      prompt.set([...prompt.current(), attachment], cursorPosition)
+    const draft = prompt.capture()
+    const editor = input.editor()
+    const cursor = draft.cursor() ?? (editor ? getCursorPosition(editor) : undefined)
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as string)
+      reader.onerror = () => reject(reader.error)
+      reader.readAsDataURL(file)
+    })
+    const attachment: ImageAttachmentPart = {
+      type: "image",
+      id: uuid(),
+      filename: file.name,
+      mime: file.type,
+      dataUrl,
     }
-    reader.readAsDataURL(file)
+    draft.set([...draft.current(), attachment], draft.cursor() ?? cursor)
   }
 
   const removeImageAttachment = (id: string) => {
@@ -63,7 +67,8 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
   }
 
   const handlePaste = async (event: ClipboardEvent) => {
-    if (!input.isFocused()) return
+    if (!active() || !input.isFocused()) return
+    const draft = prompt.capture()
     const clipboardData = event.clipboardData
     if (!clipboardData) return
 
@@ -75,10 +80,12 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
     const imageItems = fileItems.filter((item) => ACCEPTED_FILE_TYPES.includes(item.type))
 
     if (imageItems.length > 0) {
-      for (const item of imageItems) {
-        const file = item.getAsFile()
-        if (file) await addImageAttachment(file)
-      }
+      await Promise.all(
+        imageItems.map((item) => {
+          const file = item.getAsFile()
+          if (file) return addImageAttachment(file)
+        }),
+      )
       return
     }
 
@@ -95,6 +102,7 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
     // Desktop: Browser clipboard has no images and no text, try platform's native clipboard for images
     if (input.readClipboardImage && !plainText) {
       const file = await input.readClipboardImage()
+      if (!active() || !input.isFocused() || prompt.capture() !== draft) return
       if (file) {
         await addImageAttachment(file)
         return
@@ -116,7 +124,7 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
   }
 
   const handleGlobalDragOver = (event: DragEvent) => {
-    if (input.isDialogActive()) return
+    if (!active() || input.isDialogActive()) return
 
     event.preventDefault()
     const hasFiles = event.dataTransfer?.types.includes("Files")
@@ -129,14 +137,14 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
   }
 
   const handleGlobalDragLeave = (event: DragEvent) => {
-    if (input.isDialogActive()) return
+    if (!active() || input.isDialogActive()) return
     if (!event.relatedTarget) {
       input.setDraggingType(null)
     }
   }
 
   const handleGlobalDrop = async (event: DragEvent) => {
-    if (input.isDialogActive()) return
+    if (!active() || input.isDialogActive()) return
 
     event.preventDefault()
     input.setDraggingType(null)
@@ -153,12 +161,12 @@ export function createPromptAttachments(input: PromptAttachmentsInput) {
     const dropped = event.dataTransfer?.files
     if (!dropped) return
 
-    for (const file of Array.from(dropped)) {
-      if (ACCEPTED_FILE_TYPES.includes(file.type)) {
-        await addImageAttachment(file)
-      }
-    }
+    await Promise.all(Array.from(dropped).map(addImageAttachment))
   }
+
+  createEffect(() => {
+    if (!active()) input.setDraggingType(null)
+  })
 
   onMount(() => {
     document.addEventListener("dragover", handleGlobalDragOver)

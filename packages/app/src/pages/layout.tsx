@@ -12,8 +12,10 @@ import {
   Show,
   untrack,
 } from "solid-js"
-import { useNavigate, useParams } from "@solidjs/router"
+import { useLocation, useNavigate, useParams } from "@solidjs/router"
 import { useLayout, LocalProject } from "@/context/layout"
+import { ProjectNavigationProvider, type ProjectPanelProps } from "@/context/project-navigation"
+import { useSessionTabs } from "@/context/session-tabs"
 import { useGlobalSync } from "@/context/global-sync"
 import { Persist, persisted, removePersisted } from "@/utils/persist"
 import { base64Encode } from "@opencode-ai/util/encode"
@@ -47,6 +49,7 @@ import { setNavigate } from "@/utils/notification-click"
 import { Worktree as WorktreeState } from "@/utils/worktree"
 import { setSessionHandoff } from "@/pages/session/handoff"
 import * as MessageOrder from "@/utils/message"
+import { confirm as confirmMessages } from "@/context/global-sync/outbox"
 
 import { useDialog } from "@opencode-ai/ui/context/dialog"
 import { useTheme, type ColorScheme } from "@opencode-ai/ui/theme"
@@ -85,6 +88,8 @@ import {
 import { workspaceOpenState } from "./layout/sidebar-workspace-helpers"
 import { ProjectDragOverlay, SortableProject, type ProjectSidebarContext } from "./layout/sidebar-project"
 import { SidebarContent } from "./layout/sidebar-shell"
+import { SessionLoadError } from "./layout/sidebar-items"
+import { research as loadResearch } from "./layout/sidebar-sessions"
 
 export default function Layout(props: ParentProps) {
   const [store, setStore, , ready] = persisted(
@@ -106,6 +111,7 @@ export default function Layout(props: ParentProps) {
   let scrollContainerRef: HTMLDivElement | undefined
 
   const params = useParams()
+  const location = useLocation()
   const globalSDK = useGlobalSDK()
   const globalSync = useGlobalSync()
   const layout = useLayout()
@@ -122,6 +128,7 @@ export default function Layout(props: ParentProps) {
   const command = useCommand()
   const theme = useTheme()
   const language = useLanguage()
+  const tabs = useSessionTabs()
   const initialDirectory = decode64(params.dir)
   const availableThemeEntries = createMemo(() => Object.entries(theme.themes()))
   const colorSchemeOrder: ColorScheme[] = ["dark"]
@@ -132,9 +139,10 @@ export default function Layout(props: ParentProps) {
   }
   const colorSchemeLabel = (scheme: ColorScheme) => language.t(colorSchemeKey[scheme])
   const currentDir = createMemo(() => decode64(params.dir) ?? "")
+  const overview = createMemo(() => platform.platform === "web" && /^\/[^/]+\/sessions\/?$/.test(location.pathname))
 
   const [state, setState] = createStore({
-    autoselect: !initialDirectory,
+    autoselect: platform.platform !== "web" && !initialDirectory,
     busyWorkspaces: {} as Record<string, boolean>,
     hoverSession: undefined as string | undefined,
     hoverProject: undefined as string | undefined,
@@ -415,6 +423,19 @@ export default function Layout(props: ParentProps) {
       }
 
       const unsub = globalSDK.event.listen((e) => {
+        if (e.details?.type === "project.deleted") {
+          const project = e.details.properties
+          const dirs = [project.worktree, ...project.sandboxes]
+          const keys = new Set(dirs.map(workspaceKey))
+          const active = keys.has(workspaceKey(currentDir())) || currentProject()?.id === project.id
+          tabs?.removeProject(dirs)
+          layout.projects
+            .list()
+            .filter((item) => item.id === project.id || keys.has(workspaceKey(item.worktree)))
+            .forEach((item) => layout.projects.close(item.worktree))
+          if (active && overview()) navigate("/", { replace: true })
+          return
+        }
         if (e.details?.type === "worktree.ready") {
           setBusy(e.name, false)
           WorktreeState.ready(e.name)
@@ -551,6 +572,64 @@ export default function Layout(props: ParentProps) {
 
   createEffect(
     on(
+      () => [layoutReady(), overview(), params.dir] as const,
+      ([ready, page, dir]) => {
+        if (!ready || !page || !dir) return
+        const directory = decode64(dir)
+        if (!directory) {
+          showToast({
+            variant: "error",
+            title: language.t("common.requestFailed"),
+            description: language.t("directory.error.invalidUrl"),
+          })
+          navigate("/", { replace: true })
+          return
+        }
+
+        let disposed = false
+        onCleanup(() => {
+          disposed = true
+        })
+        // Overview routes have no DirectoryLayout; session routes keep their own bootstrap.
+        void globalSDK
+          .createClient({ directory, throwOnError: true })
+          .path.get()
+          .then(async (response) => {
+            if (disposed) return
+            const path = response.data
+            if (!path?.directory) throw new Error(language.t("directory.error.invalidUrl"))
+            globalSync.child(path.directory)
+            if (
+              !globalSync.data.project.some(
+                (project) => project.worktree === path.worktree || project.sandboxes?.includes(path.worktree),
+              )
+            ) {
+              await globalSync.bootstrap()
+            }
+            if (disposed) return
+            const project = globalSync.data.project.find(
+              (project) => project.worktree === path.worktree || project.sandboxes?.includes(path.worktree),
+            )
+            openProject(project && project.id !== "global" ? project.worktree : path.directory, false)
+            const slug = base64Encode(path.directory)
+            if (slug === dir) return
+            navigate(`/${slug}/sessions${location.search}${location.hash}`, { replace: true })
+          })
+          .catch((error) => {
+            if (disposed) return
+            showToast({
+              variant: "error",
+              title: language.t("common.requestFailed"),
+              description: errorMessage(error, language.t("directory.error.invalidUrl")),
+            })
+            navigate("/", { replace: true })
+          })
+      },
+    ),
+  )
+
+  createEffect(
+    on(
       () => ({ ready: pageReady(), layoutReady: layoutReady(), dir: params.dir, list: layout.projects.list() }),
       (value) => {
         if (!value.ready) return
@@ -640,7 +719,7 @@ export default function Layout(props: ParentProps) {
 
     const result: Session[] = []
     for (const dir of dirs) {
-      const [dirStore] = globalSync.child(dir, { bootstrap: true })
+      const [dirStore] = globalSync.child(dir, { bootstrap: platform.platform !== "web" })
       const dirSessions = sortedRootSessions(dirStore, now)
       result.push(...dirSessions)
     }
@@ -677,7 +756,10 @@ export default function Layout(props: ParentProps) {
       seen: lru,
       keep: sessionID,
       limit: PREFETCH_MAX_SESSIONS_PER_DIR,
-      preserve: directory === currentDir() && params.id ? [params.id] : undefined,
+      preserve: [
+        ...globalSync.session.preserve(directory),
+        ...(directory === currentDir() && params.id ? [params.id] : []),
+      ],
     })
   }
 
@@ -756,6 +838,7 @@ export default function Layout(props: ParentProps) {
 
             setStore("part", message.info.id, reconcile(mergedParts, { key: "id" }))
           }
+          confirmMessages(store, setStore, sessionID)
         })
       })
       .catch(() => undefined)
@@ -798,6 +881,7 @@ export default function Layout(props: ParentProps) {
     if (!known && lru.size >= PREFETCH_MAX_SESSIONS_PER_DIR && priority !== "high") return
     const stale = markPrefetched(directory, session.id)
     if (stale.length > 0) {
+      globalSync.session.cache.clear(directory, stale)
       const [, setStore] = globalSync.child(directory, { bootstrap: false })
       for (const id of stale) {
         globalSync.todo.set(id, undefined)
@@ -823,6 +907,7 @@ export default function Layout(props: ParentProps) {
   }
 
   createEffect(() => {
+    if (platform.platform === "web") return
     const sessions = currentSessions()
     const id = params.id
 
@@ -964,10 +1049,14 @@ export default function Layout(props: ParentProps) {
     const commands: CommandOption[] = [
       {
         id: "sidebar.toggle",
-        title: language.t("command.sidebar.toggle"),
+        title: language.t(platform.platform === "web" ? "project.sessions.title" : "command.sidebar.toggle"),
         category: language.t("command.category.view"),
         keybind: "mod+b",
-        onSelect: () => layout.sidebar.toggle(),
+        onSelect: () => {
+          if (platform.platform !== "web") return layout.sidebar.toggle()
+          const directory = currentProject()?.worktree || currentDir()
+          navigateWithSidebarReset(directory ? `/${base64Encode(directory)}/sessions` : "/")
+        },
       },
       {
         id: "project.open",
@@ -1215,6 +1304,10 @@ export default function Layout(props: ParentProps) {
     if (!directory) return
     const root = projectRoot(directory)
     server.projects.touch(root)
+    if (platform.platform === "web") {
+      navigateWithSidebarReset(`/${base64Encode(root)}/sessions`)
+      return
+    }
     const project = layout.projects.list().find((item) => item.worktree === root)
     let dirs = project
       ? effectiveWorkspaceOrder(root, [root, ...(project.sandboxes ?? [])], store.workspaceOrder[root])
@@ -1364,7 +1457,7 @@ export default function Layout(props: ParentProps) {
       return
     }
 
-    navigateWithSidebarReset(`/${base64Encode(next.worktree)}/session`)
+    navigateWithSidebarReset(`/${base64Encode(next.worktree)}/${platform.platform === "web" ? "sessions" : "session"}`)
     layout.projects.close(directory)
     queueMicrotask(() => {
       void navigateToProject(next.worktree)
@@ -1482,6 +1575,7 @@ export default function Layout(props: ParentProps) {
       })
     }
     const finalize = () => {
+      tabs?.removeProject(dirs)
       clearProjectPersist(project, sessions)
       for (const directory of dirs) {
         globalSync.project.dispose(directory)
@@ -2027,7 +2121,7 @@ export default function Layout(props: ParentProps) {
   )
 
   createEffect(() => {
-    const sidebarWidth = layout.sidebar.opened() ? layout.sidebar.width() : 48
+    const sidebarWidth = platform.platform === "web" ? 0 : layout.sidebar.opened() ? layout.sidebar.width() : 48
     document.documentElement.style.setProperty("--dialog-left-margin", `${sidebarWidth}px`)
   })
 
@@ -2035,7 +2129,7 @@ export default function Layout(props: ParentProps) {
 
   createEffect(
     on(
-      visibleSessionDirs,
+      () => (platform.platform === "web" && !overview() ? [] : visibleSessionDirs()),
       (dirs) => {
         if (dirs.length === 0) {
           loadedSessionDirs.clear()
@@ -2238,7 +2332,16 @@ export default function Layout(props: ParentProps) {
     setHoverSession,
   }
 
-  const SidebarPanel = (panelProps: { project: LocalProject | undefined; mobile?: boolean; merged?: boolean }) => {
+  const SidebarPanel = (panelProps: ProjectPanelProps) => {
+    let root: HTMLDivElement | undefined
+    const ctx = {
+      ...workspaceSidebarCtx,
+      sidebarExpanded: () => !!panelProps.page || sidebarExpanded(),
+      sidebarHovering: () => !panelProps.page && sidebarHovering(),
+      nav: () => (panelProps.page ? root : state.nav),
+      page: () => !!panelProps.page,
+      query: () => panelProps.query ?? "",
+    }
     const merged = createMemo(() => panelProps.mobile || (panelProps.merged ?? layout.sidebar.opened()))
     const hover = createMemo(() => !panelProps.mobile && panelProps.merged === false && !layout.sidebar.opened())
     const projectName = createMemo(() => {
@@ -2247,23 +2350,24 @@ export default function Layout(props: ParentProps) {
       return project.name || getFilename(project.worktree)
     })
     const projectId = createMemo(() => panelProps.project?.id ?? "")
-    const [researchProject] = createResource(
+    const [researchProject, researchActions] = createResource(
       () => {
         const project = panelProps.project
         if (!project?.id) return
         return { id: project.id, directory: project.worktree }
       },
-      async (project) => {
-        const response = await globalSDK
-          .createClient({ directory: project.directory, throwOnError: false })
-          .research.project.get({ projectId: project.id })
-        return response.data ?? undefined
-      },
+      (project) =>
+        loadResearch(
+          globalSDK
+            .createClient({ directory: project.directory, throwOnError: false })
+            .research.project.get({ projectId: project.id }),
+          true,
+        ),
     )
     const [creatingController, setCreatingController] = createSignal(false)
     const createController = async () => {
       const project = panelProps.project
-      const research = researchProject()
+      const research = researchProject()?.data
       if (!project || !research || creatingController()) return
       setCreatingController(true)
       const result = await globalSDK
@@ -2300,31 +2404,49 @@ export default function Layout(props: ParentProps) {
 
     return (
       <div
+        ref={root}
+        data-component={panelProps.page ? "project-sessions-panel" : undefined}
         classList={{
-          "flex flex-col min-h-0 min-w-0 rounded-tl-[12px] px-2": true,
-          "border border-b-0 border-border-weak-base": !merged(),
-          "border-l border-t border-border-weaker-base": merged(),
-          "bg-background-base": merged() || hover(),
-          "bg-background-stronger": !merged() && !hover(),
+          "flex flex-col min-h-0 min-w-0": true,
+          "rounded-tl-[12px] px-2": !panelProps.page,
+          "border border-b-0 border-border-weak-base": !panelProps.page && !merged(),
+          "border-l border-t border-border-weaker-base": !panelProps.page && merged(),
+          "bg-background-base": panelProps.page || merged() || hover(),
+          "bg-background-stronger": !panelProps.page && !merged() && !hover(),
+          "size-full": panelProps.page,
           "flex-1 min-w-0": panelProps.mobile,
           "max-w-full overflow-hidden": panelProps.mobile,
         }}
         style={{
-          width: panelProps.mobile ? undefined : `${Math.max(Math.max(layout.sidebar.width(), 244) - 64, 0)}px`,
+          width:
+            panelProps.mobile || panelProps.page
+              ? undefined
+              : `${Math.max(Math.max(layout.sidebar.width(), 244) - 64, 0)}px`,
         }}
       >
         <Show when={panelProps.project}>
           {(p) => (
             <>
-              <div class="shrink-0 px-2 py-1">
-                <div class="group/project flex items-start justify-between gap-2 p-2 pr-1">
+              <div class="shrink-0" classList={{ "px-2 py-1": !panelProps.page, "px-3 pt-5 pb-3": panelProps.page }}>
+                <div
+                  class="group/project flex items-start justify-between gap-2"
+                  classList={{ "p-2 pr-1": !panelProps.page }}
+                >
                   <div class="flex flex-col min-w-0">
                     <InlineEditor
                       id={`project:${projectId()}`}
                       value={projectName}
                       onSave={(next) => renameProject(p(), next)}
-                      class="text-14-medium text-text-strong truncate"
-                      displayClass="text-14-medium text-text-strong truncate"
+                      class={
+                        panelProps.page
+                          ? "text-20-medium text-text-strong truncate"
+                          : "text-14-medium text-text-strong truncate"
+                      }
+                      displayClass={
+                        panelProps.page
+                          ? "text-20-medium text-text-strong truncate"
+                          : "text-14-medium text-text-strong truncate"
+                      }
                       stopPropagation
                     />
 
@@ -2335,7 +2457,7 @@ export default function Layout(props: ParentProps) {
                       class="shrink-0"
                       contentStyle={{
                         "max-width": "640px",
-                        transform: "translate3d(52px, 0, 0)",
+                        transform: panelProps.page ? undefined : "translate3d(52px, 0, 0)",
                       }}
                     >
                       <span class="text-12-regular text-text-base truncate select-text">
@@ -2344,7 +2466,7 @@ export default function Layout(props: ParentProps) {
                     </Tooltip>
                   </div>
 
-                  <DropdownMenu modal={!sidebarHovering()}>
+                  <DropdownMenu modal={!ctx.sidebarHovering()}>
                     <DropdownMenu.Trigger
                       as={IconButton}
                       icon="dot-grid"
@@ -2353,7 +2475,8 @@ export default function Layout(props: ParentProps) {
                       data-project={base64Encode(p().worktree)}
                       class="shrink-0 size-6 rounded-md data-[expanded]:bg-surface-base-active"
                       classList={{
-                        "opacity-0 group-hover/project:opacity-100 data-[expanded]:opacity-100": !panelProps.mobile,
+                        "opacity-0 group-hover/project:opacity-100 data-[expanded]:opacity-100":
+                          !panelProps.mobile && !panelProps.page,
                       }}
                       aria-label={language.t("common.moreOptions")}
                     />
@@ -2408,48 +2531,73 @@ export default function Layout(props: ParentProps) {
               </div>
 
               <div class="flex-1 min-h-0 flex flex-col">
+                <Show when={researchProject()?.error}>
+                  <SessionLoadError
+                    error={researchProject()?.error}
+                    retry={researchActions.refetch}
+                    loading={researchProject.loading}
+                  />
+                </Show>
+                <Show when={panelProps.page || !workspacesEnabled()}>
+                  <div
+                    class="shrink-0 px-3 flex gap-2"
+                    classList={{ "py-4 flex-col": !panelProps.page, "pb-5 flex-wrap items-center": panelProps.page }}
+                  >
+                    <Button
+                      size="large"
+                      icon="plus-small"
+                      classList={{ "w-full": !panelProps.page }}
+                      onClick={() => {
+                        if (platform.platform === "web" && tabs) return tabs.new(p().worktree)
+                        navigateWithSidebarReset(`/${base64Encode(p().worktree)}/session`)
+                      }}
+                    >
+                      {language.t("command.session.new")}
+                    </Button>
+                    <Show when={researchProject()?.data}>
+                      <Button
+                        size="large"
+                        icon="plus-small"
+                        classList={{ "w-full": !panelProps.page }}
+                        disabled={creatingController()}
+                        onClick={createController}
+                      >
+                        {language.t("sidebar.research.newController")}
+                      </Button>
+                    </Show>
+                    <Show when={panelProps.page}>
+                      <Show when={workspacesEnabled()}>
+                        <Button size="large" icon="plus-small" onClick={() => createWorkspace(p())}>
+                          {language.t("workspace.new")}
+                        </Button>
+                      </Show>
+                      <Button
+                        size="large"
+                        variant="ghost"
+                        icon="archive"
+                        onClick={() => ctx.showArchivedSessionsDialog(p().worktree)}
+                      >
+                        {language.t("command.session.viewArchived")}
+                      </Button>
+                    </Show>
+                  </div>
+                </Show>
                 <Show
                   when={workspacesEnabled()}
                   fallback={
-                    <>
-                      <div class="shrink-0 py-4 px-3 flex flex-col gap-2">
-                        <Button
-                          size="large"
-                          icon="plus-small"
-                          class="w-full"
-                          onClick={() => navigateWithSidebarReset(`/${base64Encode(p().worktree)}/session`)}
-                        >
-                          {language.t("command.session.new")}
-                        </Button>
-                        <Show when={researchProject()}>
-                          <Button
-                            size="large"
-                            icon="plus-small"
-                            class="w-full"
-                            disabled={creatingController()}
-                            onClick={createController}
-                          >
-                            {language.t("sidebar.research.newController")}
-                          </Button>
-                        </Show>
-                      </div>
-                      <div class="flex-1 min-h-0">
-                        <LocalWorkspace
-                          ctx={workspaceSidebarCtx}
-                          project={p()}
-                          sortNow={sortNow}
-                          mobile={panelProps.mobile}
-                        />
-                      </div>
-                    </>
+                    <div class="flex-1 min-h-0">
+                      <LocalWorkspace ctx={ctx} project={p()} sortNow={sortNow} mobile={panelProps.mobile} />
+                    </div>
                   }
                 >
                   <>
-                    <div class="shrink-0 py-4 px-3">
-                      <Button size="large" icon="plus-small" class="w-full" onClick={() => createWorkspace(p())}>
-                        {language.t("workspace.new")}
-                      </Button>
-                    </div>
+                    <Show when={!panelProps.page}>
+                      <div class="shrink-0 py-4 px-3">
+                        <Button size="large" icon="plus-small" class="w-full" onClick={() => createWorkspace(p())}>
+                          {language.t("workspace.new")}
+                        </Button>
+                      </div>
+                    </Show>
                     <div class="relative flex-1 min-h-0">
                       <DragDropProvider
                         onDragStart={handleWorkspaceDragStart}
@@ -2469,7 +2617,7 @@ export default function Layout(props: ParentProps) {
                             <For each={workspaces()}>
                               {(directory) => (
                                 <SortableWorkspace
-                                  ctx={workspaceSidebarCtx}
+                                  ctx={ctx}
                                   directory={directory}
                                   project={p()}
                                   sortNow={sortNow}
@@ -2495,228 +2643,257 @@ export default function Layout(props: ParentProps) {
           )}
         </Show>
 
-        <div
-          class="shrink-0 px-3 py-3"
-          classList={{
-            hidden: store.gettingStartedDismissed || !(providers.all().length > 0 && providers.paid().length === 0),
-          }}
-        >
-          <div class="rounded-xl bg-background-base shadow-xs-border-base" data-component="getting-started">
-            <div class="p-3 flex flex-col gap-6">
-              <div class="flex flex-col gap-2">
-                <div class="text-14-medium text-text-strong">{language.t("sidebar.gettingStarted.title")}</div>
-                <div class="text-14-regular text-text-base" style={{ "line-height": "var(--line-height-normal)" }}>
-                  {language.t("sidebar.gettingStarted.line1")}
+        <Show when={!panelProps.page}>
+          <div
+            class="shrink-0 px-3 py-3"
+            classList={{
+              hidden: store.gettingStartedDismissed || !(providers.all().length > 0 && providers.paid().length === 0),
+            }}
+          >
+            <div class="rounded-xl bg-background-base shadow-xs-border-base" data-component="getting-started">
+              <div class="p-3 flex flex-col gap-6">
+                <div class="flex flex-col gap-2">
+                  <div class="text-14-medium text-text-strong">{language.t("sidebar.gettingStarted.title")}</div>
+                  <div class="text-14-regular text-text-base" style={{ "line-height": "var(--line-height-normal)" }}>
+                    {language.t("sidebar.gettingStarted.line1")}
+                  </div>
+                  <div class="text-14-regular text-text-base" style={{ "line-height": "var(--line-height-normal)" }}>
+                    {language.t("sidebar.gettingStarted.line2")}
+                  </div>
                 </div>
-                <div class="text-14-regular text-text-base" style={{ "line-height": "var(--line-height-normal)" }}>
-                  {language.t("sidebar.gettingStarted.line2")}
+                <div data-component="getting-started-actions">
+                  <Button size="large" icon="plus-small" onClick={connectProvider}>
+                    {language.t("command.provider.connect")}
+                  </Button>
+                  <Button size="large" variant="ghost" onClick={() => setStore("gettingStartedDismissed", true)}>
+                    Not yet
+                  </Button>
                 </div>
-              </div>
-              <div data-component="getting-started-actions">
-                <Button size="large" icon="plus-small" onClick={connectProvider}>
-                  {language.t("command.provider.connect")}
-                </Button>
-                <Button size="large" variant="ghost" onClick={() => setStore("gettingStartedDismissed", true)}>
-                  Not yet
-                </Button>
               </div>
             </div>
           </div>
-        </div>
+        </Show>
       </div>
     )
   }
 
   return (
-    <div class="relative bg-background-base flex-1 min-h-0 flex flex-col select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text">
-      <Titlebar />
-      <div class="flex-1 min-h-0 relative overflow-x-hidden">
-        <nav
-          aria-label={language.t("sidebar.nav.projectsAndSessions")}
-          data-component="sidebar-nav-desktop"
-          classList={{
-            "hidden xl:block": true,
-            "absolute inset-y-0 left-0": true,
-            "z-10": true,
-          }}
-          style={{ width: `${Math.max(layout.sidebar.width(), 244)}px` }}
-          ref={(el) => {
-            setState("nav", el)
-          }}
-          onMouseEnter={() => {
-            disarm()
-          }}
-          onMouseLeave={() => {
-            aim.reset()
-            if (!sidebarHovering()) return
+    <ProjectNavigationProvider
+      value={{
+        project: currentProject,
+        select: (directory) => openProject(directory),
+        open: chooseProject,
+        settings: openSettings,
+        help: () => platform.openLink("https://opencode.ai/desktop-feedback"),
+        Panel: SidebarPanel,
+      }}
+    >
+      <div class="relative bg-background-base flex-1 min-h-0 flex flex-col select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text">
+        <Titlebar />
+        <div class="flex-1 min-h-0 relative overflow-x-hidden">
+          <Show when={platform.platform !== "web"}>
+            <nav
+              aria-label={language.t("sidebar.nav.projectsAndSessions")}
+              data-component="sidebar-nav-desktop"
+              classList={{
+                "hidden xl:block": true,
+                "absolute inset-y-0 left-0": true,
+                "z-10": true,
+              }}
+              style={{ width: `${Math.max(layout.sidebar.width(), 244)}px` }}
+              ref={(el) => {
+                setState("nav", el)
+              }}
+              onMouseEnter={() => {
+                disarm()
+              }}
+              onMouseLeave={() => {
+                aim.reset()
+                if (!sidebarHovering()) return
 
-            arm()
-          }}
-        >
-          <div class="@container w-full h-full contain-strict">
-            <SidebarContent
-              opened={() => layout.sidebar.opened()}
-              aimMove={aim.move}
-              projects={() => layout.projects.list()}
-              renderProject={(project) => (
-                <SortableProject ctx={projectSidebarCtx} project={project} sortNow={sortNow} />
-              )}
-              handleDragStart={handleDragStart}
-              handleDragEnd={handleDragEnd}
-              handleDragOver={handleDragOver}
-              openProjectLabel={language.t("command.project.open")}
-              openProjectKeybind={() => command.keybind("project.open")}
-              onOpenProject={chooseProject}
-              renderProjectOverlay={() => (
-                <ProjectDragOverlay projects={() => layout.projects.list()} activeProject={() => store.activeProject} />
-              )}
-              settingsLabel={() => language.t("sidebar.settings")}
-              settingsKeybind={() => command.keybind("settings.open")}
-              onOpenSettings={openSettings}
-              helpLabel={() => language.t("sidebar.help")}
-              onOpenHelp={() => platform.openLink("https://opencode.ai/desktop-feedback")}
-              renderPanel={() => (
-                <Show when={currentProject()} keyed>
-                  {(project) => <SidebarPanel project={project} merged />}
-                </Show>
-              )}
+                arm()
+              }}
+            >
+              <div class="@container w-full h-full contain-strict">
+                <SidebarContent
+                  opened={() => layout.sidebar.opened()}
+                  aimMove={aim.move}
+                  projects={() => layout.projects.list()}
+                  renderProject={(project) => (
+                    <SortableProject ctx={projectSidebarCtx} project={project} sortNow={sortNow} />
+                  )}
+                  handleDragStart={handleDragStart}
+                  handleDragEnd={handleDragEnd}
+                  handleDragOver={handleDragOver}
+                  openProjectLabel={language.t("command.project.open")}
+                  openProjectKeybind={() => command.keybind("project.open")}
+                  onOpenProject={chooseProject}
+                  renderProjectOverlay={() => (
+                    <ProjectDragOverlay
+                      projects={() => layout.projects.list()}
+                      activeProject={() => store.activeProject}
+                    />
+                  )}
+                  settingsLabel={() => language.t("sidebar.settings")}
+                  settingsKeybind={() => command.keybind("settings.open")}
+                  onOpenSettings={openSettings}
+                  helpLabel={() => language.t("sidebar.help")}
+                  onOpenHelp={() => platform.openLink("https://opencode.ai/desktop-feedback")}
+                  renderPanel={() => (
+                    <Show when={currentProject()} keyed>
+                      {(project) => <SidebarPanel project={project} merged />}
+                    </Show>
+                  )}
+                />
+              </div>
+              <Show when={layout.sidebar.opened()}>
+                <div onPointerDown={() => setSizing(true)}>
+                  <ResizeHandle
+                    direction="horizontal"
+                    size={layout.sidebar.width()}
+                    min={244}
+                    max={typeof window === "undefined" ? 1000 : window.innerWidth * 0.3 + 64}
+                    collapseThreshold={244}
+                    onResize={(w) => {
+                      setSizing(true)
+                      if (sizet !== undefined) clearTimeout(sizet)
+                      sizet = window.setTimeout(() => setSizing(false), 120)
+                      layout.sidebar.resize(w)
+                    }}
+                    onCollapse={layout.sidebar.close}
+                  />
+                </div>
+              </Show>
+            </nav>
+
+            <div
+              class="hidden xl:block pointer-events-none absolute top-0 right-0 z-0 border-t border-border-weaker-base"
+              style={{ left: "calc(4rem + 12px)" }}
             />
-          </div>
-          <Show when={layout.sidebar.opened()}>
-            <div onPointerDown={() => setSizing(true)}>
-              <ResizeHandle
-                direction="horizontal"
-                size={layout.sidebar.width()}
-                min={244}
-                max={typeof window === "undefined" ? 1000 : window.innerWidth * 0.3 + 64}
-                collapseThreshold={244}
-                onResize={(w) => {
-                  setSizing(true)
-                  if (sizet !== undefined) clearTimeout(sizet)
-                  sizet = window.setTimeout(() => setSizing(false), 120)
-                  layout.sidebar.resize(w)
+
+            <div class="xl:hidden">
+              <div
+                classList={{
+                  "fixed inset-x-0 top-10 bottom-0 z-40 transition-opacity duration-200": true,
+                  "opacity-100 pointer-events-auto": layout.mobileSidebar.opened(),
+                  "opacity-0 pointer-events-none": !layout.mobileSidebar.opened(),
                 }}
-                onCollapse={layout.sidebar.close}
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) layout.mobileSidebar.hide()
+                }}
               />
+              <nav
+                aria-label={language.t("sidebar.nav.projectsAndSessions")}
+                data-component="sidebar-nav-mobile"
+                classList={{
+                  "@container fixed top-10 bottom-0 left-0 z-50 w-full max-w-[400px] overflow-hidden border-r border-border-weaker-base bg-background-base transition-transform duration-200 ease-out": true,
+                  "translate-x-0": layout.mobileSidebar.opened(),
+                  "-translate-x-full": !layout.mobileSidebar.opened(),
+                }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <SidebarContent
+                  mobile
+                  opened={() => layout.sidebar.opened()}
+                  aimMove={aim.move}
+                  projects={() => layout.projects.list()}
+                  renderProject={(project) => (
+                    <SortableProject ctx={projectSidebarCtx} project={project} sortNow={sortNow} mobile />
+                  )}
+                  handleDragStart={handleDragStart}
+                  handleDragEnd={handleDragEnd}
+                  handleDragOver={handleDragOver}
+                  openProjectLabel={language.t("command.project.open")}
+                  openProjectKeybind={() => command.keybind("project.open")}
+                  onOpenProject={chooseProject}
+                  renderProjectOverlay={() => (
+                    <ProjectDragOverlay
+                      projects={() => layout.projects.list()}
+                      activeProject={() => store.activeProject}
+                    />
+                  )}
+                  settingsLabel={() => language.t("sidebar.settings")}
+                  settingsKeybind={() => command.keybind("settings.open")}
+                  onOpenSettings={openSettings}
+                  helpLabel={() => language.t("sidebar.help")}
+                  onOpenHelp={() => platform.openLink("https://opencode.ai/desktop-feedback")}
+                  renderPanel={() => <SidebarPanel project={currentProject()} mobile />}
+                />
+              </nav>
             </div>
           </Show>
-        </nav>
 
-        <div
-          class="hidden xl:block pointer-events-none absolute top-0 right-0 z-0 border-t border-border-weaker-base"
-          style={{ left: "calc(4rem + 12px)" }}
-        />
-
-        <div class="xl:hidden">
           <div
             classList={{
-              "fixed inset-x-0 top-10 bottom-0 z-40 transition-opacity duration-200": true,
-              "opacity-100 pointer-events-auto": layout.mobileSidebar.opened(),
-              "opacity-0 pointer-events-none": !layout.mobileSidebar.opened(),
+              "absolute inset-0": true,
+              "xl:inset-y-0 xl:right-0 xl:left-[var(--main-left)]": platform.platform !== "web",
+              "z-20": true,
+              "transition-[left] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[left] motion-reduce:transition-none":
+                platform.platform !== "web" && !sizing(),
             }}
-            onClick={(e) => {
-              if (e.target === e.currentTarget) layout.mobileSidebar.hide()
-            }}
-          />
-          <nav
-            aria-label={language.t("sidebar.nav.projectsAndSessions")}
-            data-component="sidebar-nav-mobile"
-            classList={{
-              "@container fixed top-10 bottom-0 left-0 z-50 w-full max-w-[400px] overflow-hidden border-r border-border-weaker-base bg-background-base transition-transform duration-200 ease-out": true,
-              "translate-x-0": layout.mobileSidebar.opened(),
-              "-translate-x-full": !layout.mobileSidebar.opened(),
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <SidebarContent
-              mobile
-              opened={() => layout.sidebar.opened()}
-              aimMove={aim.move}
-              projects={() => layout.projects.list()}
-              renderProject={(project) => (
-                <SortableProject ctx={projectSidebarCtx} project={project} sortNow={sortNow} mobile />
-              )}
-              handleDragStart={handleDragStart}
-              handleDragEnd={handleDragEnd}
-              handleDragOver={handleDragOver}
-              openProjectLabel={language.t("command.project.open")}
-              openProjectKeybind={() => command.keybind("project.open")}
-              onOpenProject={chooseProject}
-              renderProjectOverlay={() => (
-                <ProjectDragOverlay projects={() => layout.projects.list()} activeProject={() => store.activeProject} />
-              )}
-              settingsLabel={() => language.t("sidebar.settings")}
-              settingsKeybind={() => command.keybind("settings.open")}
-              onOpenSettings={openSettings}
-              helpLabel={() => language.t("sidebar.help")}
-              onOpenHelp={() => platform.openLink("https://opencode.ai/desktop-feedback")}
-              renderPanel={() => <SidebarPanel project={currentProject()} mobile />}
-            />
-          </nav>
-        </div>
-
-        <div
-          classList={{
-            "absolute inset-0": true,
-            "xl:inset-y-0 xl:right-0 xl:left-[var(--main-left)]": true,
-            "z-20": true,
-            "transition-[left] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-[left] motion-reduce:transition-none":
-              !sizing(),
-          }}
-          style={{
-            "--main-left": layout.sidebar.opened() ? `${Math.max(layout.sidebar.width(), 244)}px` : "4rem",
-          }}
-        >
-          <main
-            classList={{
-              "size-full overflow-x-hidden flex flex-col items-start contain-strict border-t border-border-weak-base bg-background-base xl:border-l xl:rounded-tl-[12px]": true,
+            style={{
+              "--main-left":
+                platform.platform === "web"
+                  ? "0px"
+                  : layout.sidebar.opened()
+                    ? `${Math.max(layout.sidebar.width(), 244)}px`
+                    : "4rem",
             }}
           >
-            <Show when={!autoselecting()} fallback={<div class="size-full" />}>
-              {props.children}
-            </Show>
-          </main>
-        </div>
+            <main
+              classList={{
+                "size-full overflow-x-hidden flex flex-col items-start contain-strict border-t border-border-weak-base bg-background-base": true,
+                "xl:border-l xl:rounded-tl-[12px]": platform.platform !== "web",
+              }}
+            >
+              <Show when={platform.platform === "web" || !autoselecting()} fallback={<div class="size-full" />}>
+                {props.children}
+              </Show>
+            </main>
+          </div>
 
-        <div
-          classList={{
-            "hidden xl:flex absolute inset-y-0 left-16 z-30": true,
-            "opacity-100 translate-x-0 pointer-events-auto": peeked() && !layout.sidebar.opened(),
-            "opacity-0 -translate-x-2 pointer-events-none": !peeked() || layout.sidebar.opened(),
-            "transition-[opacity,transform] motion-reduce:transition-none": true,
-            "duration-180 ease-out": peeked() && !layout.sidebar.opened(),
-            "duration-120 ease-in": !peeked() || layout.sidebar.opened(),
-          }}
-          onMouseMove={disarm}
-          onMouseEnter={() => {
-            disarm()
-            aim.reset()
-          }}
-          onPointerDown={disarm}
-          onMouseLeave={() => {
-            arm()
-          }}
-        >
-          <Show when={peek()} keyed>
-            {(project) => <SidebarPanel project={project} merged={false} />}
+          <Show when={platform.platform !== "web"}>
+            <div
+              classList={{
+                "hidden xl:flex absolute inset-y-0 left-16 z-30": true,
+                "opacity-100 translate-x-0 pointer-events-auto": peeked() && !layout.sidebar.opened(),
+                "opacity-0 -translate-x-2 pointer-events-none": !peeked() || layout.sidebar.opened(),
+                "transition-[opacity,transform] motion-reduce:transition-none": true,
+                "duration-180 ease-out": peeked() && !layout.sidebar.opened(),
+                "duration-120 ease-in": !peeked() || layout.sidebar.opened(),
+              }}
+              onMouseMove={disarm}
+              onMouseEnter={() => {
+                disarm()
+                aim.reset()
+              }}
+              onPointerDown={disarm}
+              onMouseLeave={() => {
+                arm()
+              }}
+            >
+              <Show when={peek()} keyed>
+                {(project) => <SidebarPanel project={project} merged={false} />}
+              </Show>
+            </div>
+
+            <div
+              classList={{
+                "hidden xl:block pointer-events-none absolute inset-y-0 right-0 z-25 overflow-hidden": true,
+                "opacity-100 translate-x-0": peeked() && !layout.sidebar.opened(),
+                "opacity-0 -translate-x-2": !peeked() || layout.sidebar.opened(),
+                "transition-[opacity,transform] motion-reduce:transition-none": true,
+                "duration-180 ease-out": peeked() && !layout.sidebar.opened(),
+                "duration-120 ease-in": !peeked() || layout.sidebar.opened(),
+              }}
+              style={{ left: `calc(4rem + ${Math.max(Math.max(layout.sidebar.width(), 244) - 64, 0)}px)` }}
+            >
+              <div class="h-full w-px" style={{ "box-shadow": "var(--shadow-sidebar-overlay)" }} />
+            </div>
           </Show>
         </div>
-
-        <div
-          classList={{
-            "hidden xl:block pointer-events-none absolute inset-y-0 right-0 z-25 overflow-hidden": true,
-            "opacity-100 translate-x-0": peeked() && !layout.sidebar.opened(),
-            "opacity-0 -translate-x-2": !peeked() || layout.sidebar.opened(),
-            "transition-[opacity,transform] motion-reduce:transition-none": true,
-            "duration-180 ease-out": peeked() && !layout.sidebar.opened(),
-            "duration-120 ease-in": !peeked() || layout.sidebar.opened(),
-          }}
-          style={{ left: `calc(4rem + ${Math.max(Math.max(layout.sidebar.width(), 244) - 64, 0)}px)` }}
-        >
-          <div class="h-full w-px" style={{ "box-shadow": "var(--shadow-sidebar-overlay)" }} />
-        </div>
+        <Toast.Region />
       </div>
-      <Toast.Region />
-    </div>
+    </ProjectNavigationProvider>
   )
 }

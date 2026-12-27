@@ -1,13 +1,22 @@
-import { batch, createMemo } from "solid-js"
-import { createStore, produce, reconcile } from "solid-js/store"
+import { batch, createEffect, createMemo, onCleanup } from "solid-js"
+import { produce, reconcile } from "solid-js/store"
+import { useParams } from "@solidjs/router"
 import type { Message, Part } from "@opencode-ai/sdk/v2/client"
 import { Binary } from "@opencode-ai/util/binary"
 import { retry } from "@opencode-ai/util/retry"
 import { createSimpleContext } from "@opencode-ai/ui/context"
 import { reconcileSessionStatus } from "./global-sync/bootstrap"
-import { SESSION_CACHE_LIMIT, dropSessionCaches, pickSessionCacheEvictions } from "./global-sync/session-cache"
+import { confirm } from "./global-sync/outbox"
+import {
+  SESSION_CACHE_LIMIT,
+  dropSessionCaches,
+  pickSessionCacheEvictions,
+  preserveSessions,
+  sessionCacheKey as keyFor,
+} from "./global-sync/session-cache"
 import { useGlobalSync } from "./global-sync"
 import { useSDK } from "./sdk"
+import { useSessionView } from "./session-view"
 import * as MessageOrder from "@/utils/message"
 import { settle } from "@/utils/revalidate"
 
@@ -19,13 +28,11 @@ function runInflight(map: Map<string, Promise<void>>, key: string, task: () => P
   const pending = map.get(key)
   if (pending) return pending
   const promise = task().finally(() => {
-    map.delete(key)
+    if (map.get(key) === promise) map.delete(key)
   })
   map.set(key, promise)
   return promise
 }
-
-const keyFor = (directory: string, id: string) => `${directory}\n${id}`
 
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
 
@@ -82,6 +89,15 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
   init: () => {
     const globalSync = useGlobalSync()
     const sdk = useSDK()
+    const cache = globalSync.session.cache
+
+    if (useSessionView()) {
+      const params = useParams()
+      createEffect(() => {
+        if (!params.id) return
+        onCleanup(globalSync.session.pin(sdk.directory, params.id))
+      })
+    }
 
     type Child = ReturnType<(typeof globalSync)["child"]>
     type Setter = Child[1]
@@ -93,18 +109,6 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
     }
     const absolute = (path: string) => (current()[0].path.directory + "/" + path).replace("//", "/")
     const messagePageSize = 200
-    const inflight = new Map<string, Promise<void>>()
-    const inflightDiff = new Map<string, Promise<void>>()
-    const inflightTodo = new Map<string, Promise<void>>()
-    const inflightWorkflow = new Map<string, Promise<void>>()
-    const maxDirs = 30
-    const seen = new Map<string, Set<string>>()
-    const [meta, setMeta] = createStore({
-      limit: {} as Record<string, number>,
-      complete: {} as Record<string, boolean>,
-      loading: {} as Record<string, boolean>,
-      at: {} as Record<string, number>,
-    })
 
     const getSession = (sessionID: string) => {
       const store = current()[0]
@@ -113,61 +117,33 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       return undefined
     }
 
-    const seenFor = (directory: string) => {
-      const existing = seen.get(directory)
-      if (existing) {
-        seen.delete(directory)
-        seen.set(directory, existing)
-        return existing
-      }
-      const created = new Set<string>()
-      seen.set(directory, created)
-      while (seen.size > maxDirs) {
-        const first = seen.keys().next().value
-        if (!first) break
-        const stale = [...(seen.get(first) ?? [])]
-        seen.delete(first)
-        const [, setStore] = globalSync.child(first, { bootstrap: false })
-        evict(first, setStore, stale)
-      }
-      return created
-    }
-
-    const clearMeta = (directory: string, sessionIDs: string[]) => {
-      if (sessionIDs.length === 0) return
-      setMeta(
-        produce((draft) => {
-          for (const sessionID of sessionIDs) {
-            const key = keyFor(directory, sessionID)
-            delete draft.limit[key]
-            delete draft.complete[key]
-            delete draft.loading[key]
-            delete draft.at[key]
-          }
-        }),
-      )
-    }
-
     const evict = (directory: string, setStore: Setter, sessionIDs: string[]) => {
       if (sessionIDs.length === 0) return
-      for (const sessionID of sessionIDs) {
-        globalSync.todo.set(sessionID, undefined)
-      }
-      setStore(
-        produce((draft) => {
-          dropSessionCaches(draft, sessionIDs)
-        }),
-      )
-      clearMeta(directory, sessionIDs)
+      batch(() => {
+        cache.clear(directory, sessionIDs)
+        for (const sessionID of sessionIDs) {
+          globalSync.todo.set(sessionID, undefined)
+          globalSync.workflow.set(sessionID, undefined)
+        }
+        setStore(
+          produce((draft) => {
+            dropSessionCaches(draft, sessionIDs)
+          }),
+        )
+      })
     }
 
     const touch = (directory: string, setStore: Setter, sessionID: string) => {
+      const seen = cache.seen.get(directory) ?? new Set<string>()
+      cache.seen.set(directory, seen)
       const stale = pickSessionCacheEvictions({
-        seen: seenFor(directory),
+        seen,
         keep: sessionID,
         limit: SESSION_CACHE_LIMIT,
+        preserve: globalSync.session.preserve(directory),
       })
       evict(directory, setStore, stale)
+      return cache.track(directory, sessionID)
     }
 
     const fetchMessages = async (input: { client: typeof sdk.client; sessionID: string; limit: number }) => {
@@ -184,37 +160,37 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
       }
     }
 
-    const tracked = (directory: string, sessionID: string) => seen.get(directory)?.has(sessionID) ?? false
-
     const loadMessages = async (input: {
       directory: string
       client: typeof sdk.client
       setStore: Setter
       sessionID: string
       limit: number
+      valid: () => boolean
     }) => {
       const key = keyFor(input.directory, input.sessionID)
-      if (meta.loading[key]) return false
+      if (!input.valid() || cache.meta.loading[key]) return false
 
-      setMeta("loading", key, true)
+      cache.setMeta("loading", key, true)
       try {
         const next = await settle(
           () => globalSync.message.revision(input.directory, input.sessionID),
           () => fetchMessages(input),
         )
         if (!next) return false
-        if (!tracked(input.directory, input.sessionID)) return false
+        if (!input.valid()) return false
         batch(() => {
           input.setStore("message", input.sessionID, reconcile(next.session, { key: "id" }))
           for (const p of next.part) {
             input.setStore("part", p.id, p.part)
           }
-          setMeta("limit", key, input.limit)
-          setMeta("complete", key, next.complete)
+          confirm(globalSync.child(input.directory)[0], input.setStore, input.sessionID)
+          cache.setMeta("limit", key, input.limit)
+          cache.setMeta("complete", key, next.complete)
         })
         return true
       } finally {
-        if (tracked(input.directory, input.sessionID)) setMeta("loading", key, false)
+        if (input.valid()) cache.setMeta("loading", key, false)
       }
     }
 
@@ -282,11 +258,11 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const [store, setStore] = globalSync.child(directory)
           const key = keyFor(directory, sessionID)
 
-          touch(directory, setStore, sessionID)
+          const valid = touch(directory, setStore, sessionID)
 
           const cached = store.message[sessionID]
           const hasSession = Binary.search(store.session, sessionID, (s) => s.id).found
-          if (cached !== undefined && hasSession && meta.limit[key] !== undefined) {
+          if (cached !== undefined && hasSession && cache.meta.limit[key] !== undefined) {
             const sorted = MessageOrder.sort(cached)
             if (sorted.some((message, index) => message.id !== cached[index]?.id)) {
               setStore("message", sessionID, reconcile(sorted, { key: "id" }))
@@ -294,12 +270,12 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
             return
           }
 
-          return runInflight(inflight, key, async () => {
-            const limit = meta.limit[key] ?? messagePageSize
+          return runInflight(cache.inflight, key, async () => {
+            const limit = Math.max(cache.meta.limit[key] ?? messagePageSize, cached?.length ?? 0)
             const sessionReq = hasSession
               ? Promise.resolve()
               : retry(() => client.session.get({ sessionID })).then((session) => {
-                  if (!tracked(directory, sessionID)) return
+                  if (!valid()) return
                   const data = session.data
                   if (!data) return
                   setStore(
@@ -323,9 +299,10 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
                 setStore,
                 sessionID,
                 limit,
+                valid,
               }),
             ])
-            if (loaded && tracked(directory, sessionID)) setMeta("at", key, Date.now())
+            if (loaded && valid()) cache.setMeta("at", key, Date.now())
           })
         },
         async reload(sessionID: string) {
@@ -333,10 +310,10 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const client = sdk.client
           const [store, setStore] = globalSync.child(directory)
           const key = keyFor(directory, sessionID)
-          touch(directory, setStore, sessionID)
-          const limit = meta.limit[key] ?? messagePageSize
+          const valid = touch(directory, setStore, sessionID)
+          const limit = Math.max(cache.meta.limit[key] ?? messagePageSize, store.message[sessionID]?.length ?? 0)
 
-          return runInflight(inflight, `${key}\nreload`, async () => {
+          return runInflight(cache.inflight, `${key}\nreload`, async () => {
             const revision = globalSync.message.revision(directory, sessionID)
             const [session, status, loaded] = await Promise.all([
               retry(() => client.session.get({ sessionID })),
@@ -347,9 +324,10 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
                 setStore,
                 sessionID,
                 limit,
+                valid,
               }),
             ])
-            if (!tracked(directory, sessionID)) return
+            if (!valid()) return
             if (revision !== globalSync.message.revision(directory, sessionID)) return
             batch(() => {
               if (session.data) {
@@ -371,24 +349,24 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
                 status: status.data ?? {},
                 keep: Object.keys(status.data ?? {}).filter((id) => id !== sessionID),
               })
-              if (loaded) setMeta("at", key, Date.now())
+              if (loaded) cache.setMeta("at", key, Date.now())
             })
           })
         },
         fresh(sessionID: string, ttl: number) {
-          return Date.now() - (meta.at[keyFor(sdk.directory, sessionID)] ?? 0) <= ttl
+          return Date.now() - (cache.meta.at[keyFor(sdk.directory, sessionID)] ?? 0) <= ttl
         },
         async diff(sessionID: string) {
           const directory = sdk.directory
           const client = sdk.client
           const [store, setStore] = globalSync.child(directory)
-          touch(directory, setStore, sessionID)
+          const valid = touch(directory, setStore, sessionID)
           if (store.session_diff[sessionID] !== undefined) return
 
           const key = keyFor(directory, sessionID)
-          return runInflight(inflightDiff, key, () =>
+          return runInflight(cache.diff, key, () =>
             retry(() => client.session.diff({ sessionID })).then((diff) => {
-              if (!tracked(directory, sessionID)) return
+              if (!valid()) return
               setStore("session_diff", sessionID, reconcile(diff.data ?? [], { key: "file" }))
             }),
           )
@@ -397,7 +375,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const directory = sdk.directory
           const client = sdk.client
           const [store, setStore] = globalSync.child(directory)
-          touch(directory, setStore, sessionID)
+          const valid = touch(directory, setStore, sessionID)
           const existing = store.todo[sessionID]
           const cached = globalSync.data.session_todo[sessionID]
           if (existing !== undefined) {
@@ -412,9 +390,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           }
 
           const key = keyFor(directory, sessionID)
-          return runInflight(inflightTodo, key, () =>
+          return runInflight(cache.todo, key, () =>
             retry(() => client.session.todo({ sessionID })).then((todo) => {
-              if (!tracked(directory, sessionID)) return
+              if (!valid()) return
               const list = todo.data ?? []
               setStore("todo", sessionID, reconcile(list, { key: "id" }))
               globalSync.todo.set(sessionID, list)
@@ -425,7 +403,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const directory = sdk.directory
           const client = sdk.client
           const [store, setStore] = globalSync.child(directory)
-          touch(directory, setStore, sessionID)
+          const valid = touch(directory, setStore, sessionID)
           const existing = store.workflow[sessionID]
           const cached = globalSync.data.session_workflow[sessionID]
           if (existing !== undefined) {
@@ -440,9 +418,9 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           }
 
           const key = keyFor(directory, sessionID)
-          return runInflight(inflightWorkflow, key, () =>
+          return runInflight(cache.workflow, key, () =>
             retry(() => client.session.workflow({ sessionID })).then((res) => {
-              if (!tracked(directory, sessionID)) return
+              if (!valid()) return
               const data = res.data ?? undefined
               if (!data) return
               setStore("workflow", sessionID, reconcile(data))
@@ -455,37 +433,41 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
             const store = current()[0]
             const key = keyFor(sdk.directory, sessionID)
             if (store.message[sessionID] === undefined) return false
-            if (meta.limit[key] === undefined) return false
-            if (meta.complete[key]) return false
+            if (cache.meta.limit[key] === undefined) return false
+            if (cache.meta.complete[key]) return false
             return true
           },
           loading(sessionID: string) {
             const key = keyFor(sdk.directory, sessionID)
-            return meta.loading[key] ?? false
+            return cache.meta.loading[key] ?? false
           },
           async loadMore(sessionID: string, count?: number) {
             const directory = sdk.directory
             const client = sdk.client
-            const [, setStore] = globalSync.child(directory)
-            touch(directory, setStore, sessionID)
+            const [store, setStore] = globalSync.child(directory)
+            const valid = touch(directory, setStore, sessionID)
             const key = keyFor(directory, sessionID)
             const step = count ?? messagePageSize
-            if (meta.loading[key]) return
-            if (meta.complete[key]) return
+            if (cache.meta.loading[key]) return
+            if (cache.meta.complete[key]) return
 
-            const currentLimit = meta.limit[key] ?? messagePageSize
+            const currentLimit = Math.max(
+              cache.meta.limit[key] ?? messagePageSize,
+              store.message[sessionID]?.length ?? 0,
+            )
             await loadMessages({
               directory,
               client,
               setStore,
               sessionID,
               limit: currentLimit + step,
+              valid,
             })
           },
         },
         evict(sessionID: string, directory = sdk.directory) {
+          if (globalSync.session.preserve(directory).includes(sessionID)) return
           const [, setStore] = globalSync.child(directory)
-          seenFor(directory).delete(sessionID)
           evict(directory, setStore, [sessionID])
         },
         fetch: async (count = 10) => {
@@ -494,11 +476,18 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const [store, setStore] = globalSync.child(directory)
           setStore("limit", (x) => x + count)
           await client.session.list().then((x) => {
-            const sessions = (x.data ?? [])
-              .filter((s) => !!s?.id)
-              .sort((a, b) => cmp(a.id, b.id))
-              .slice(0, store.limit)
-            setStore("session", reconcile(sessions, { key: "id" }))
+            const sessions = (x.data ?? []).filter((s) => !!s?.id).sort((a, b) => cmp(a.id, b.id))
+            setStore(
+              "session",
+              reconcile(
+                preserveSessions(
+                  sessions.slice(0, store.limit),
+                  [...sessions, ...store.session],
+                  globalSync.session.preserve(directory),
+                ),
+                { key: "id" },
+              ),
+            )
           })
         },
         more: createMemo(() => current()[0].session.length >= current()[0].limit),
@@ -507,6 +496,7 @@ export const { use: useSync, provider: SyncProvider } = createSimpleContext({
           const client = sdk.client
           const [, setStore] = globalSync.child(directory)
           await client.session.update({ sessionID, time: { archived: Date.now() } })
+          evict(directory, setStore, [sessionID])
           setStore(
             produce((draft) => {
               const match = Binary.search(draft.session, sessionID, (s) => s.id)

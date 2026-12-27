@@ -71,6 +71,10 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => sync.data.session_status?.[props.sessionID ?? ""] ?? { type: "idle" })
+  const steering = createMemo(() => {
+    const current = status()
+    if (current.type !== "idle") return current.steering
+  })
   const history = usePromptHistory()
   const stash = usePromptStash()
   const command = useCommandDialog()
@@ -525,7 +529,7 @@ export function Prompt(props: PromptProps) {
     },
   ])
 
-  async function submit() {
+  async function submit(priority: "normal" | "urgent" = "normal") {
     if (props.disabled) return
     if (autocomplete?.visible) return
     if (!store.prompt.input) return
@@ -638,7 +642,17 @@ export function Prompt(props: PromptProps) {
           })),
         ],
       }
-      sdk.client.session.prompt(request).catch(() => {})
+      const run = steering()
+      if (run) {
+        sdk.client.session
+          .promptAsync(
+            { sessionID, messageID, parts: request.parts, steering: { runID: run.runID, priority } },
+            { throwOnError: true },
+          )
+          .catch(() => toast.show({ variant: "error", message: "Instruction not queued. Press ↑ to recall it." }))
+      } else {
+        sdk.client.session.prompt(request).catch(() => {})
+      }
     }
     history.append({
       ...store.prompt,
@@ -889,6 +903,11 @@ export function Prompt(props: PromptProps) {
                     return
                   }
                 }
+                if (store.mode === "normal" && steering() && !autocomplete.visible && e.ctrl && e.name === "return") {
+                  e.preventDefault()
+                  void submit("urgent")
+                  return
+                }
                 if (store.mode === "normal") autocomplete.onKeyDown(e)
                 if (!autocomplete.visible) {
                   if (
@@ -915,7 +934,7 @@ export function Prompt(props: PromptProps) {
                     input.cursorOffset = input.plainText.length
                 }
               }}
-              onSubmit={submit}
+              onSubmit={() => submit()}
               onPaste={async (event: PasteEvent) => {
                 if (props.disabled) {
                   event.preventDefault()
@@ -1131,11 +1150,19 @@ export function Prompt(props: PromptProps) {
                   {store.interrupt > 0 ? "again to interrupt" : "interrupt"}
                 </span>
               </text>
+              <Show when={steering()?.pending}>
+                {(count) => <text fg={theme.textMuted}>{count()} queued</text>}
+              </Show>
             </box>
           </Show>
           <Show when={status().type !== "retry"}>
             <box gap={2} flexDirection="row">
               <Switch>
+                <Match when={steering() && store.mode === "normal"}>
+                  <text fg={theme.text}>
+                    enter <span style={{ fg: theme.textMuted }}>append</span>  ctrl+enter <span style={{ fg: theme.textMuted }}>urgent</span>
+                  </text>
+                </Match>
                 <Match when={store.mode === "normal"}>
                   <Show when={local.model.variant.list().length > 0}>
                     <text fg={theme.text}>
