@@ -5,6 +5,7 @@ import { tmpdir } from "../fixture/fixture"
 import { Instance } from "../../src/project/instance"
 import { Provider } from "../../src/provider/provider"
 import { Env } from "../../src/env"
+import { SessionCompaction } from "../../src/session/compaction"
 
 test("provider loaded from env variable", async () => {
   await using tmp = await tmpdir({
@@ -746,6 +747,45 @@ test("model inherits properties from existing database model", async () => {
       expect(model.capabilities.toolcall).toBe(true)
       expect(model.capabilities.attachment).toBe(true)
       expect(model.limit.context).toBeGreaterThan(0)
+    },
+  })
+})
+
+test.each([
+  { name: "catalog", override: undefined, input: 922_000 },
+  { name: "name", override: { name: "Astra custom" }, input: 922_000 },
+  { name: "options", override: { options: { reasoningSummary: "auto" } }, input: 922_000 },
+  { name: "variants", override: { variants: { high: { reasoningEffort: "high" } } }, input: 922_000 },
+  {
+    name: "explicit input",
+    override: { limit: { context: 1_050_000, input: 800_000, output: 128_000 } },
+    input: 800_000,
+  },
+])("preserves Astra input limits with $name configuration", async (entry) => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Bun.write(
+        path.join(dir, "openresearch.json"),
+        JSON.stringify({
+          enabled_providers: ["openai"],
+          provider: {
+            openai: {
+              options: { apiKey: "test-key" },
+              models: entry.override ? { "gpt-6-astra": entry.override } : {},
+            },
+          },
+        }),
+      )
+    },
+  })
+  await Instance.provide({
+    directory: tmp.path,
+    fn: async () => {
+      const model = await Provider.getModel("openai", "gpt-6-astra")
+      expect(model.limit).toEqual({ context: 1_050_000, input: entry.input, output: 128_000 })
+      const tokens = { input: entry.input - 20_000, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+      expect(await SessionCompaction.isOverflow({ model, tokens })).toBe(true)
+      expect(await SessionCompaction.isOverflow({ model, tokens: { ...tokens, input: tokens.input - 1 } })).toBe(false)
     },
   })
 })

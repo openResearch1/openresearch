@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import path from "path"
 import { jsonSchema, tool, type ModelMessage } from "ai"
 import { LLM } from "../../src/session/llm"
@@ -392,7 +392,7 @@ describe("session.llm.stream", () => {
     await using tmp = await tmpdir({
       init: async (dir) => {
         await Bun.write(
-          path.join(dir, "opencode.json"),
+          path.join(dir, "openresearch.json"),
           JSON.stringify({
             $schema: "https://opencode.ai/config.json",
             enabled_providers: [providerID],
@@ -519,7 +519,7 @@ describe("session.llm.stream", () => {
     await using tmp = await tmpdir({
       init: async (dir) => {
         await Bun.write(
-          path.join(dir, "opencode.json"),
+          path.join(dir, "openresearch.json"),
           JSON.stringify({
             $schema: "https://opencode.ai/config.json",
             enabled_providers: ["openai"],
@@ -615,6 +615,155 @@ describe("session.llm.stream", () => {
     })
   })
 
+  test.each([undefined, "low", "medium", "high", "xhigh", "max"])(
+    "sends GPT-6 Astra OAuth wire payload with %s reasoning and Fast/default tiers",
+    async (variant) => {
+      const { model } = await loadFixture("openai", "gpt-6-astra")
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await Bun.write(
+            path.join(dir, "openresearch.json"),
+            JSON.stringify({
+              enabled_providers: ["openai"],
+              provider: {
+                openai: {
+                  npm: "@ai-sdk/openai",
+                  api: "https://api.openai.com/v1",
+                  models: { [model.id]: model },
+                },
+              },
+            }),
+          )
+        },
+      })
+      const auth = await Auth.get("openai")
+      const captures: Capture[] = []
+      // Intercept after SDK serialization and the real OAuth loader's URL/header rewrite.
+      const fetch = spyOn(globalThis, "fetch").mockImplementation(
+        Object.assign(
+          async (input: RequestInfo | URL, init?: RequestInit) => {
+            const request = new Request(input, init)
+            captures.push({
+              url: new URL(request.url),
+              headers: request.headers,
+              body: await request.json(),
+            })
+            return createEventResponse([
+              {
+                type: "response.created",
+                response: { id: "resp-astra", created_at: 1, model: model.id, service_tier: null },
+              },
+              {
+                type: "response.output_item.added",
+                output_index: 0,
+                item: { id: "item-astra", type: "message", role: "assistant", content: [] },
+              },
+              { type: "response.output_text.delta", item_id: "item-astra", delta: "Hello", logprobs: null },
+              {
+                type: "response.output_item.done",
+                output_index: 0,
+                item: {
+                  id: "item-astra",
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "Hello", annotations: [] }],
+                },
+              },
+              {
+                type: "response.completed",
+                response: {
+                  incomplete_details: null,
+                  usage: {
+                    input_tokens: 1,
+                    input_tokens_details: null,
+                    output_tokens: 1,
+                    output_tokens_details: null,
+                  },
+                  service_tier: null,
+                },
+              },
+            ])
+          },
+          { preconnect: globalThis.fetch.preconnect },
+        ),
+      )
+      try {
+        await Auth.set("openai", {
+          type: "oauth",
+          access: "test-astra-access",
+          refresh: "test-astra-refresh",
+          expires: Date.now() + 3_600_000,
+          accountId: "test-astra-account",
+        })
+        await Instance.provide({
+          directory: tmp.path,
+          fn: async () => {
+            const resolved = await Provider.getModel("openai", model.id)
+            expect(resolved.capabilities.fast).toBe(true)
+            expect(resolved.limit).toEqual({ context: 1_050_000, input: 922_000, output: 128_000 })
+            expect(Object.keys(resolved.variants ?? {})).toEqual(["low", "medium", "high", "xhigh", "max"])
+            const agent = {
+              name: "test",
+              mode: "primary",
+              options: {},
+              permission: [{ permission: "*", pattern: "*", action: "allow" }],
+            } satisfies Agent.Info
+            const user = {
+              id: "user-astra",
+              sessionID: "session-astra",
+              role: "user",
+              time: { created: Date.now() },
+              agent: agent.name,
+              model: { providerID: "openai", modelID: resolved.id },
+              variant,
+            } satisfies MessageV2.User
+
+            for (const serviceTier of ["priority", "default"] as const) {
+              // Explicit default must override an inherited Fast preference.
+              resolved.options.serviceTier = "priority"
+              const stream = await LLM.stream({
+                user: { ...user, serviceTier },
+                sessionID: user.sessionID,
+                model: resolved,
+                agent,
+                system: ["You are a helpful assistant."],
+                abort: new AbortController().signal,
+                messages: [{ role: "user", content: "Hello" }],
+                tools: {},
+              })
+              for await (const event of stream.fullStream) {
+                if (event.type === "error") throw event.error
+              }
+              expect(await stream.text).toBe("Hello")
+              expect(captures).toHaveLength(serviceTier === "priority" ? 1 : 2)
+              const capture = captures.at(-1)!
+              expect(capture.url.href).toBe("https://chatgpt.com/backend-api/codex/responses")
+              expect(capture.headers.get("authorization")).toBe("Bearer test-astra-access")
+              expect(capture.headers.get("chatgpt-account-id")).toBe("test-astra-account")
+              expect(capture.body.model).toBe("gpt-6-astra")
+              expect(capture.body.stream).toBe(true)
+              expect(capture.body.reasoning).toEqual(variant ? { effort: variant, summary: "auto" } : undefined)
+              expect(capture.body.input).toContainEqual({
+                role: "developer",
+                content: "You are a helpful assistant.",
+              })
+              expect(capture.body.include).toContain("reasoning.encrypted_content")
+              expect(capture.body.prompt_cache_key).toBe(user.sessionID)
+              expect(capture.body.store).toBe(false)
+              expect(capture.body).not.toHaveProperty("max_output_tokens")
+              if (serviceTier === "priority") expect(capture.body.service_tier).toBe("priority")
+              if (serviceTier === "default") expect(capture.body).not.toHaveProperty("service_tier")
+            }
+          },
+        })
+      } finally {
+        fetch.mockRestore()
+        if (auth) await Auth.set("openai", auth)
+        if (!auth) await Auth.remove("openai")
+      }
+    },
+  )
+
   test("sends messages API payload for Anthropic models", async () => {
     const server = state.server
     if (!server) {
@@ -668,7 +817,7 @@ describe("session.llm.stream", () => {
     await using tmp = await tmpdir({
       init: async (dir) => {
         await Bun.write(
-          path.join(dir, "opencode.json"),
+          path.join(dir, "openresearch.json"),
           JSON.stringify({
             $schema: "https://opencode.ai/config.json",
             enabled_providers: [providerID],
@@ -729,7 +878,8 @@ describe("session.llm.stream", () => {
         expect(body.model).toBe(resolved.api.id)
         expect(body.max_tokens).toBe(ProviderTransform.maxOutputTokens(resolved))
         expect(body.temperature).toBe(0.4)
-        expect(body.top_p).toBe(0.9)
+        // The Anthropic adapter omits top_p when temperature is explicitly set.
+        expect(body.top_p).toBeUndefined()
       },
     })
   })
@@ -769,7 +919,7 @@ describe("session.llm.stream", () => {
     await using tmp = await tmpdir({
       init: async (dir) => {
         await Bun.write(
-          path.join(dir, "opencode.json"),
+          path.join(dir, "openresearch.json"),
           JSON.stringify({
             $schema: "https://opencode.ai/config.json",
             enabled_providers: [providerID],

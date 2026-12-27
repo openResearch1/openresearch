@@ -389,7 +389,7 @@ export namespace ProviderTransform {
   const WIDELY_SUPPORTED_EFFORTS = ["low", "medium", "high"]
   const OPENAI_EFFORTS = ["none", "minimal", ...WIDELY_SUPPORTED_EFFORTS, "xhigh"]
 
-  export function variants(model: Provider.Model): Record<string, Record<string, any>> {
+  export function variants(model: Provider.Model, oauth = false): Record<string, Record<string, any>> {
     if (!model.capabilities.reasoning) return {}
 
     const id = model.id.toLowerCase()
@@ -547,6 +547,14 @@ export namespace ProviderTransform {
         // https://v5.ai-sdk.dev/providers/ai-sdk-providers/openai
         if (id === "gpt-5-pro") return {}
         const openaiEfforts = iife(() => {
+          if (model.api.id === "gpt-6.3-astra") return [...WIDELY_SUPPORTED_EFFORTS, "xhigh", "max"]
+          if (["gpt-6.2-sol", "gpt-6.2-astra"].includes(model.api.id)) {
+            return [...WIDELY_SUPPORTED_EFFORTS, "xhigh", ...(oauth ? ["max"] : [])]
+          }
+          if (model.api.id === "gpt-6.1-sol") return [...WIDELY_SUPPORTED_EFFORTS, "xhigh", "max"]
+          if (["gpt-6-sol", "gpt-6-luna"].includes(model.api.id)) {
+            return [...(oauth ? [] : ["none"]), ...WIDELY_SUPPORTED_EFFORTS, "xhigh", "max"]
+          }
           if (id === "gpt-6-astra") return [...WIDELY_SUPPORTED_EFFORTS, "xhigh", "max"]
           if (id === "gpt-5.6-sol") return ["none", ...WIDELY_SUPPORTED_EFFORTS, "xhigh", "max"]
           if (id.includes("codex")) {
@@ -903,6 +911,16 @@ export namespace ProviderTransform {
   }
 
   export function providerOptions(model: Provider.Model, options: { [x: string]: any }) {
+    const gated =
+      model.api.npm === "@ai-sdk/openai" ||
+      model.api.npm === "@ai-sdk/azure" ||
+      model.api.npm === "@ai-sdk/amazon-bedrock/mantle"
+    const normalized =
+      gated &&
+      (model.capabilities.reasoning || options.reasoningEffort !== undefined || options.reasoningSummary !== undefined)
+        ? { ...options, forceReasoning: true }
+        : options
+
     if (model.api.npm === "@ai-sdk/gateway") {
       // Gateway providerOptions are split across two namespaces:
       // - `gateway`: gateway-native routing/caching controls (order, only, byok, etc.)
@@ -912,8 +930,8 @@ export namespace ProviderTransform {
       const i = model.api.id.indexOf("/")
       const rawSlug = i > 0 ? model.api.id.slice(0, i) : undefined
       const slug = rawSlug ? (SLUG_OVERRIDES[rawSlug] ?? rawSlug) : undefined
-      const gateway = options.gateway
-      const rest = Object.fromEntries(Object.entries(options).filter(([k]) => k !== "gateway"))
+      const gateway = normalized.gateway
+      const rest = Object.fromEntries(Object.entries(normalized).filter(([k]) => k !== "gateway"))
       const has = Object.keys(rest).length > 0
 
       const result: Record<string, any> = {}
@@ -934,7 +952,7 @@ export namespace ProviderTransform {
     }
 
     const key = sdkKey(model.api.npm) ?? model.providerID
-    return { [key]: options }
+    return { [key]: normalized }
   }
 
   export function maxOutputTokens(model: Provider.Model): number {

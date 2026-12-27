@@ -25,6 +25,8 @@ const ALLOWED_MODELS = new Set([
   "gpt-5.1-codex",
   "gpt-5.5",
   "gpt-6-astra",
+  "gpt-6-sol",
+  "gpt-6-luna",
 ])
 const DISALLOWED_MODELS = new Set(["gpt-5.5-pro"])
 const FAST_MODELS = new Set([
@@ -36,6 +38,10 @@ const FAST_MODELS = new Set([
   "gpt-5.6-terra",
   "gpt-5.6-luna",
   "gpt-6-astra",
+  "gpt-6-sol",
+  "gpt-6-luna",
+  "gpt-6.1-sol",
+  "gpt-6.3-astra",
 ])
 
 export function allowed(id: string) {
@@ -452,6 +458,10 @@ export async function CodexAuthPlugin(input: PluginInput): Promise<Hooks> {
         // Zero out costs for Codex (included with ChatGPT subscription)
         for (const model of Object.values(provider.models)) {
           Object.assign(model.capabilities, { fast: fast(model.api.id) })
+          if (["gpt-6-sol", "gpt-6-luna"].includes(model.api.id)) {
+            // Use the OAuth context budget rather than the catalog's API input limit.
+            model.limit = { context: 400_000, output: model.limit.output }
+          }
           model.cost = {
             input: 0,
             output: 0,

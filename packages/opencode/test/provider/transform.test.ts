@@ -260,6 +260,31 @@ describe("ProviderTransform.providerOptions", () => {
       ...overrides,
     }) as any
 
+  test("forces reasoning for capable OpenAI models without mutating options", () => {
+    const options = { store: false }
+    expect(ProviderTransform.providerOptions(createModel(), options)).toEqual({
+      openai: { store: false, forceReasoning: true },
+    })
+    expect(options).toEqual({ store: false })
+  })
+
+  test.each([{ reasoningEffort: "max" }, { reasoningSummary: "auto" }])(
+    "forces explicit reasoning options even without model capabilities: %j",
+    (options) => {
+      const model = createModel()
+      model.capabilities.reasoning = false
+      expect(ProviderTransform.providerOptions(model, { ...options, forceReasoning: false })).toEqual({
+        openai: { ...options, forceReasoning: true },
+      })
+    },
+  )
+
+  test("does not force reasoning for non-reasoning OpenAI models", () => {
+    const model = createModel()
+    model.capabilities.reasoning = false
+    expect(ProviderTransform.providerOptions(model, { store: false })).toEqual({ openai: { store: false } })
+  })
+
   test("uses sdk key for non-gateway models", () => {
     const model = createModel({
       providerID: "my-bedrock",

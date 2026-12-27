@@ -1,0 +1,232 @@
+diff --git a/src/chat/openai-chat-language-model.ts b/src/chat/openai-chat-language-model.ts
+--- a/src/chat/openai-chat-language-model.ts
++++ b/src/chat/openai-chat-language-model.ts
+@@ -269,29 +269,1 @@
+-    // Validate flex processing support
+-    if (
+-      openaiOptions.serviceTier === 'flex' &&
+-      !modelCapabilities.supportsFlexProcessing
+-    ) {
+-      warnings.push({
+-        type: 'unsupported',
+-        feature: 'serviceTier',
+-        details:
+-          'flex processing is only available for o3, o4-mini, and gpt-5 models',
+-      });
+-      baseArgs.service_tier = undefined;
+-    }
+-
+-    // Validate priority processing support
+-    if (
+-      openaiOptions.serviceTier === 'priority' &&
+-      !modelCapabilities.supportsPriorityProcessing
+-    ) {
+-      warnings.push({
+-        type: 'unsupported',
+-        feature: 'serviceTier',
+-        details:
+-          'priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported',
+-      });
+-      baseArgs.service_tier = undefined;
+-    }
+-
+     const {
+diff --git a/src/responses/openai-responses-language-model.ts b/src/responses/openai-responses-language-model.ts
+--- a/src/responses/openai-responses-language-model.ts
++++ b/src/responses/openai-responses-language-model.ts
+@@ -406,31 +406,1 @@
+-    // Validate flex processing support
+-    if (
+-      openaiOptions?.serviceTier === 'flex' &&
+-      !modelCapabilities.supportsFlexProcessing
+-    ) {
+-      warnings.push({
+-        type: 'unsupported',
+-        feature: 'serviceTier',
+-        details:
+-          'flex processing is only available for o3, o4-mini, and gpt-5 models',
+-      });
+-      // Remove from args if not supported
+-      delete (baseArgs as any).service_tier;
+-    }
+-
+-    // Validate priority processing support
+-    if (
+-      openaiOptions?.serviceTier === 'priority' &&
+-      !modelCapabilities.supportsPriorityProcessing
+-    ) {
+-      warnings.push({
+-        type: 'unsupported',
+-        feature: 'serviceTier',
+-        details:
+-          'priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported',
+-      });
+-      // Remove from args if not supported
+-      delete (baseArgs as any).service_tier;
+-    }
+-
+     const shellToolEnvType = (
+diff --git a/dist/index.js b/dist/index.js
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -811,18 +811,2 @@
+     }
+-    if (openaiOptions.serviceTier === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+-    if (openaiOptions.serviceTier === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+     const {
+@@ -4849,18 +4833,2 @@
+     }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+     const shellToolEnvType = (_i = (_h = (_g = tools == null ? void 0 : tools.find(
+diff --git a/dist/index.mjs b/dist/index.mjs
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -802,18 +802,2 @@
+     }
+-    if (openaiOptions.serviceTier === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+-    if (openaiOptions.serviceTier === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+     const {
+@@ -4928,18 +4912,2 @@
+     }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+     const shellToolEnvType = (_i = (_h = (_g = tools == null ? void 0 : tools.find(
+diff --git a/dist/internal/index.js b/dist/internal/index.js
+--- a/dist/internal/index.js
++++ b/dist/internal/index.js
+@@ -838,18 +838,2 @@
+     }
+-    if (openaiOptions.serviceTier === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+-    if (openaiOptions.serviceTier === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+     const {
+@@ -5110,18 +5094,2 @@
+     }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+     const shellToolEnvType = (_i = (_h = (_g = tools == null ? void 0 : tools.find(
+diff --git a/dist/internal/index.mjs b/dist/internal/index.mjs
+--- a/dist/internal/index.mjs
++++ b/dist/internal/index.mjs
+@@ -794,18 +794,2 @@
+     }
+-    if (openaiOptions.serviceTier === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+-    if (openaiOptions.serviceTier === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      baseArgs.service_tier = void 0;
+-    }
+     const {
+@@ -5166,18 +5150,2 @@
+     }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "flex" && !modelCapabilities.supportsFlexProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "flex processing is only available for o3, o4-mini, and gpt-5 models"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+-    if ((openaiOptions == null ? void 0 : openaiOptions.serviceTier) === "priority" && !modelCapabilities.supportsPriorityProcessing) {
+-      warnings.push({
+-        type: "unsupported",
+-        feature: "serviceTier",
+-        details: "priority processing is only available for supported models (gpt-4, gpt-5, gpt-5-mini, o3, o4-mini) and requires Enterprise access. gpt-5-nano is not supported"
+-      });
+-      delete baseArgs.service_tier;
+-    }
+     const shellToolEnvType = (_i = (_h = (_g = tools == null ? void 0 : tools.find(

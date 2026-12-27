@@ -36,6 +36,9 @@ describe("plugin.codex", () => {
       "gpt-5.10",
       "gpt-6.0",
       "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-6.1-sol",
     ])("allows %s", (id) => {
       expect(allowed(id)).toBe(true)
     })
@@ -55,13 +58,19 @@ describe("plugin.codex", () => {
       "gpt-5.6-terra",
       "gpt-5.6-luna",
       "gpt-6-astra",
+      "gpt-6-sol",
+      "gpt-6-luna",
+      "gpt-6.1-sol",
     ])("supports %s", (id) => {
       expect(fast(id)).toBe(true)
     })
 
-    test.each(["gpt-5.3-codex", "gpt-5.6-nano", "gpt-5.6-sol-preview", "gpt-6.0"])("rejects %s", (id) => {
-      expect(fast(id)).toBe(false)
-    })
+    test.each(["gpt-5.3-codex", "gpt-5.6-nano", "gpt-5.6-sol-preview", "gpt-6.0", "gpt-6.1-sol-preview"])(
+      "rejects %s",
+      (id) => {
+        expect(fast(id)).toBe(false)
+      },
+    )
   })
 
   describe("parseJwtClaims", () => {
