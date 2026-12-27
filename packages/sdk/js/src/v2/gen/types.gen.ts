@@ -124,6 +124,8 @@ export type UserMessage = {
   id: string
   sessionID: string
   role: "user"
+  clientMessageID?: string
+  initialPartCount?: number
   time: {
     created: number
   }
@@ -525,6 +527,8 @@ export type CollabReturnPart = {
     | "child_failed"
     | "child_waiting"
     | "child_progress"
+    | "child_attention"
+    | "child_milestone"
     | "remote_task_terminal"
     | "scheduled_task_due"
     | "cancel"
@@ -538,6 +542,18 @@ export type CollabReturnPart = {
   payload?: {
     [key: string]: unknown
   }
+}
+
+export type CollabInstructionPart = {
+  id: string
+  sessionID: string
+  messageID: string
+  type: "collab_instruction"
+  instructionID: string
+  sender: string | null
+  runID: string
+  priority: "normal" | "urgent"
+  text: string
 }
 
 export type Part =
@@ -554,6 +570,7 @@ export type Part =
   | RetryPart
   | CompactionPart
   | CollabReturnPart
+  | CollabInstructionPart
 
 export type EventMessagePartUpdated = {
   type: "message.part.updated"
@@ -589,6 +606,13 @@ export type CollabAgentPolicy = {
   progress_injection?: "none" | "latest" | "all"
   summarize?: boolean
   detach_on_terminal?: boolean
+  supervision?: {
+    mode: "passive" | "milestone" | "active"
+    min_interval_ms?: number
+    max_wakes_per_run?: number
+    notify_on_stall?: boolean
+    notify_on_error?: boolean
+  }
 }
 
 export type CollabAgentSpec = {
@@ -716,6 +740,9 @@ export type EventCollabMessagePosted = {
       | "child_failed"
       | "child_waiting"
       | "child_progress"
+      | "child_attention"
+      | "child_milestone"
+      | "parent_instruction"
       | "remote_task_terminal"
       | "session_remote_task_terminal"
       | "scheduled_task_due"
@@ -736,6 +763,9 @@ export type EventCollabMessageConsumed = {
       | "child_failed"
       | "child_waiting"
       | "child_progress"
+      | "child_attention"
+      | "child_milestone"
+      | "parent_instruction"
       | "remote_task_terminal"
       | "session_remote_task_terminal"
       | "scheduled_task_due"
@@ -743,6 +773,25 @@ export type EventCollabMessageConsumed = {
       | "cancel"
       | "user_input"
       | "system"
+  }
+}
+
+export type EventCollabRunControl = {
+  type: "collab.run.control"
+  properties: {
+    agentId: string
+    runId: string
+    action: "urgent" | "pause" | "unpause"
+  }
+}
+
+export type EventCollabMessageInjected = {
+  type: "collab.message.injected"
+  properties: {
+    agentId: string
+    runId: string
+    messageId: string
+    deliveryId: string
   }
 }
 
@@ -789,12 +838,20 @@ export type SessionStatus =
     }
   | {
       type: "retry"
+      steering?: {
+        runID: string
+        pending: number
+      }
       attempt: number
       message: string
       next: number
     }
   | {
       type: "busy"
+      steering?: {
+        runID: string
+        pending: number
+      }
     }
 
 export type EventSessionStatus = {
@@ -1018,7 +1075,7 @@ export type Pty = {
   args: Array<string>
   cwd: string
   status: "running" | "exited"
-  pid: number
+  pid?: number
   type?: "local" | "remote"
   remote_server_id?: string
   remote_label?: string
@@ -1279,6 +1336,8 @@ export type Event =
   | EventCollabAgentFailed
   | EventCollabMessagePosted
   | EventCollabMessageConsumed
+  | EventCollabRunControl
+  | EventCollabMessageInjected
   | EventCollabRootDriveEnded
   | EventPermissionAsked
   | EventPermissionReplied
@@ -2104,6 +2163,8 @@ export type CollabReturnPartInput = {
     | "child_failed"
     | "child_waiting"
     | "child_progress"
+    | "child_attention"
+    | "child_milestone"
     | "remote_task_terminal"
     | "scheduled_task_due"
     | "cancel"
@@ -2136,12 +2197,20 @@ export type CollabMessage = {
   id: string
   recipient_agent_id: string
   sender_agent_id: string | null
+  sender_run_id: string | null
+  recipient_run_id: string | null
+  delivery_id: string | null
+  time_injected: number | null
+  step_id: string | null
   run_id: string | null
   kind:
     | "child_done"
     | "child_failed"
     | "child_waiting"
     | "child_progress"
+    | "child_attention"
+    | "child_milestone"
+    | "parent_instruction"
     | "remote_task_terminal"
     | "session_remote_task_terminal"
     | "scheduled_task_due"
@@ -2159,6 +2228,31 @@ export type CollabMessage = {
 export type CollabMessagesResponse = {
   agent_id: string
   messages: Array<CollabMessage>
+}
+
+export type CollabRun = {
+  id: string
+  agent_id: string
+  parent_agent_id: string
+  parent_run_id: string | null
+  binding: "spawned" | "leased" | "attached"
+  initiator: "human" | "agent"
+  paused: boolean
+  status:
+    | "idle"
+    | "pending"
+    | "running"
+    | "blocked_on_children"
+    | "waiting_interaction"
+    | "completed"
+    | "failed"
+    | "canceled"
+  time_started: number
+  time_ended: number | null
+  summary: string | null
+  steps: number
+  tokens: number
+  cost: number
 }
 
 export type CollabSessionAgentResponse = {
@@ -4170,6 +4264,10 @@ export type SessionPromptAsyncData = {
     variant?: string
     serviceTier?: "default" | "priority"
     parts: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput | CollabReturnPartInput>
+    steering?: {
+      runID: string
+      priority: "normal" | "urgent"
+    }
   }
   path: {
     /**
@@ -4193,6 +4291,12 @@ export type SessionPromptAsyncErrors = {
    * Not found
    */
   404: NotFoundError
+  /**
+   * The target run is no longer accepting instructions
+   */
+  409: {
+    message: string
+  }
 }
 
 export type SessionPromptAsyncError = SessionPromptAsyncErrors[keyof SessionPromptAsyncErrors]
@@ -6093,6 +6197,70 @@ export type ResearchProjectSessionTreeResponses = {
 export type ResearchProjectSessionTreeResponse =
   ResearchProjectSessionTreeResponses[keyof ResearchProjectSessionTreeResponses]
 
+export type ResearchServerProbeSupportData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/research/server/probe"
+}
+
+export type ResearchServerProbeSupportResponses = {
+  /**
+   * Probe support on this backend
+   */
+  200: {
+    supported: boolean
+  }
+}
+
+export type ResearchServerProbeSupportResponse =
+  ResearchServerProbeSupportResponses[keyof ResearchServerProbeSupportResponses]
+
+export type ResearchServerProbeData = {
+  body?: never
+  path: {
+    serverId: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/research/server/{serverId}/probe"
+}
+
+export type ResearchServerProbeErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * Not found
+   */
+  404: NotFoundError
+}
+
+export type ResearchServerProbeError = ResearchServerProbeErrors[keyof ResearchServerProbeErrors]
+
+export type ResearchServerProbeResponses = {
+  /**
+   * Probe stages, or supported:false on non-Windows backends
+   */
+  200: {
+    supported: boolean
+    ok: boolean | null
+    stages: Array<{
+      name: "config" | "dns" | "ssh" | "sftp" | "bash" | "screen" | "pty" | "forward"
+      status: "passed" | "failed" | "untested"
+      message: string
+    }>
+  }
+}
+
+export type ResearchServerProbeResponse = ResearchServerProbeResponses[keyof ResearchServerProbeResponses]
+
 export type ResearchServerListData = {
   body?: never
   path?: never
@@ -7267,6 +7435,9 @@ export type CollabAgentMessagesData = {
       | "child_failed"
       | "child_waiting"
       | "child_progress"
+      | "child_attention"
+      | "child_milestone"
+      | "parent_instruction"
       | "remote_task_terminal"
       | "session_remote_task_terminal"
       | "scheduled_task_due"
@@ -7275,6 +7446,8 @@ export type CollabAgentMessagesData = {
       | "user_input"
       | "system"
     limit?: number
+    before?: string
+    run?: string
   }
   url: "/collab/agent/{agentId}/messages"
 }
@@ -7296,6 +7469,137 @@ export type CollabAgentMessagesResponses = {
 }
 
 export type CollabAgentMessagesResponse = CollabAgentMessagesResponses[keyof CollabAgentMessagesResponses]
+
+export type CollabAgentRunsData = {
+  body?: never
+  path: {
+    agentId: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/collab/agent/{agentId}/runs"
+}
+
+export type CollabAgentRunsErrors = {
+  /**
+   * Not found
+   */
+  404: NotFoundError
+}
+
+export type CollabAgentRunsError = CollabAgentRunsErrors[keyof CollabAgentRunsErrors]
+
+export type CollabAgentRunsResponses = {
+  /**
+   * Run history
+   */
+  200: {
+    runs: Array<CollabRun>
+    progress: CollabMessage | null
+  }
+}
+
+export type CollabAgentRunsResponse = CollabAgentRunsResponses[keyof CollabAgentRunsResponses]
+
+export type CollabAgentSteerData = {
+  body?: {
+    runId: string
+    parentId: string
+    generation: number
+    message: string
+    priority?: "normal" | "urgent"
+    requestId?: string
+  }
+  path: {
+    agentId: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/collab/agent/{agentId}/steer"
+}
+
+export type CollabAgentSteerErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * Not found
+   */
+  404: NotFoundError
+  /**
+   * Run changed or not controllable
+   */
+  409: {
+    message: string
+  }
+}
+
+export type CollabAgentSteerError = CollabAgentSteerErrors[keyof CollabAgentSteerErrors]
+
+export type CollabAgentSteerResponses = {
+  /**
+   * Queued
+   */
+  200: {
+    agent_id: string
+    run_id: string
+    message_id: string
+    delivery: "queued"
+    agent_status: string
+  }
+}
+
+export type CollabAgentSteerResponse = CollabAgentSteerResponses[keyof CollabAgentSteerResponses]
+
+export type CollabAgentPauseData = {
+  body?: {
+    runId: string
+    parentId: string
+    generation: number
+    paused: boolean
+  }
+  path: {
+    agentId: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/collab/agent/{agentId}/pause"
+}
+
+export type CollabAgentPauseErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+  /**
+   * Not found
+   */
+  404: NotFoundError
+  /**
+   * Run changed or not controllable
+   */
+  409: {
+    message: string
+  }
+}
+
+export type CollabAgentPauseError = CollabAgentPauseErrors[keyof CollabAgentPauseErrors]
+
+export type CollabAgentPauseResponses = {
+  /**
+   * Updated run
+   */
+  200: CollabRun
+}
+
+export type CollabAgentPauseResponse = CollabAgentPauseResponses[keyof CollabAgentPauseResponses]
 
 export type CollabSessionAgentGetData = {
   body?: never

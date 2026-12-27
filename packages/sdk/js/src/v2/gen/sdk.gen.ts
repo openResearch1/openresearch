@@ -26,6 +26,12 @@ import type {
   CollabAgentGetResponses,
   CollabAgentMessagesErrors,
   CollabAgentMessagesResponses,
+  CollabAgentPauseErrors,
+  CollabAgentPauseResponses,
+  CollabAgentRunsErrors,
+  CollabAgentRunsResponses,
+  CollabAgentSteerErrors,
+  CollabAgentSteerResponses,
   CollabAgentStopErrors,
   CollabAgentStopResponses,
   CollabPeerSessionsListResponses,
@@ -230,6 +236,9 @@ import type {
   ResearchServerListResponses,
   ResearchServerMirrorErrors,
   ResearchServerMirrorResponses,
+  ResearchServerProbeErrors,
+  ResearchServerProbeResponses,
+  ResearchServerProbeSupportResponses,
   ResearchServerUpdateErrors,
   ResearchServerUpdateResponses,
   ResearchSessionAtomGetErrors,
@@ -2293,6 +2302,10 @@ export class Session2 extends HeyApiClient {
       variant?: string
       serviceTier?: "default" | "priority"
       parts?: Array<TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput | CollabReturnPartInput>
+      steering?: {
+        runID: string
+        priority: "normal" | "urgent"
+      }
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -2314,6 +2327,7 @@ export class Session2 extends HeyApiClient {
             { in: "body", key: "variant" },
             { in: "body", key: "serviceTier" },
             { in: "body", key: "parts" },
+            { in: "body", key: "steering" },
           ],
         },
       ],
@@ -4166,6 +4180,70 @@ export class Experiment extends HeyApiClient {
 
 export class Server extends HeyApiClient {
   /**
+   * Get remote server probe support
+   *
+   * Report backend probe support without loading SSH modules or connecting to any server.
+   */
+  public probeSupport<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<ResearchServerProbeSupportResponses, unknown, ThrowOnError>({
+      url: "/research/server/probe",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Probe a remote server from Windows
+   *
+   * Check DNS, SSH authentication, SFTP readiness, bash, and screen. PTY and forwarding are not tested.
+   */
+  public probe<ThrowOnError extends boolean = false>(
+    parameters: {
+      serverId: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "serverId" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<ResearchServerProbeResponses, ResearchServerProbeErrors, ThrowOnError>(
+      {
+        url: "/research/server/{serverId}/probe",
+        ...options,
+        ...params,
+      },
+    )
+  }
+
+  /**
    * List all remote servers
    */
   public list<ThrowOnError extends boolean = false>(
@@ -5071,6 +5149,9 @@ export class Agent extends HeyApiClient {
         | "child_failed"
         | "child_waiting"
         | "child_progress"
+        | "child_attention"
+        | "child_milestone"
+        | "parent_instruction"
         | "remote_task_terminal"
         | "session_remote_task_terminal"
         | "scheduled_task_due"
@@ -5079,6 +5160,8 @@ export class Agent extends HeyApiClient {
         | "user_input"
         | "system"
       limit?: number
+      before?: string
+      run?: string
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -5092,6 +5175,8 @@ export class Agent extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "query", key: "kind" },
             { in: "query", key: "limit" },
+            { in: "query", key: "before" },
+            { in: "query", key: "run" },
           ],
         },
       ],
@@ -5100,6 +5185,126 @@ export class Agent extends HeyApiClient {
       url: "/collab/agent/{agentId}/messages",
       ...options,
       ...params,
+    })
+  }
+
+  /**
+   * Recent delegation history, current progress and run controls
+   */
+  public runs<ThrowOnError extends boolean = false>(
+    parameters: {
+      agentId: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "agentId" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<CollabAgentRunsResponses, CollabAgentRunsErrors, ThrowOnError>({
+      url: "/collab/agent/{agentId}/runs",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
+   * Queue human guidance for a specific delegated run
+   */
+  public steer<ThrowOnError extends boolean = false>(
+    parameters: {
+      agentId: string
+      directory?: string
+      workspace?: string
+      runId?: string
+      parentId?: string
+      generation?: number
+      message?: string
+      priority?: "normal" | "urgent"
+      requestId?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "agentId" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "runId" },
+            { in: "body", key: "parentId" },
+            { in: "body", key: "generation" },
+            { in: "body", key: "message" },
+            { in: "body", key: "priority" },
+            { in: "body", key: "requestId" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<CollabAgentSteerResponses, CollabAgentSteerErrors, ThrowOnError>({
+      url: "/collab/agent/{agentId}/steer",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Pause or release a delegated run at a safe checkpoint
+   */
+  public pause<ThrowOnError extends boolean = false>(
+    parameters: {
+      agentId: string
+      directory?: string
+      workspace?: string
+      runId?: string
+      parentId?: string
+      generation?: number
+      paused?: boolean
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "agentId" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "runId" },
+            { in: "body", key: "parentId" },
+            { in: "body", key: "generation" },
+            { in: "body", key: "paused" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<CollabAgentPauseResponses, CollabAgentPauseErrors, ThrowOnError>({
+      url: "/collab/agent/{agentId}/pause",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
     })
   }
 

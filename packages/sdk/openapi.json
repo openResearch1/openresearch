@@ -161,6 +161,178 @@
         ]
       }
     },
+    "/auth/{providerID}/accounts": {
+      "get": {
+        "operationId": "auth.accounts",
+        "summary": "List auth accounts",
+        "description": "List authentication account metadata for a provider",
+        "responses": {
+          "200": {
+            "description": "Authentication accounts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AuthAccount"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "providerID",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.auth.accounts({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/auth/{providerID}/accounts/{accountID}": {
+      "patch": {
+        "operationId": "auth.select",
+        "summary": "Select auth account",
+        "description": "Select the active authentication account for a provider",
+        "responses": {
+          "200": {
+            "description": "Whether the authentication account was selected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "providerID",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "accountID",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.auth.select({\n  ...\n})"
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "auth.removeAccount",
+        "summary": "Remove auth account",
+        "description": "Remove one authentication account for a provider",
+        "responses": {
+          "200": {
+            "description": "Whether the authentication account was removed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "in": "path",
+            "name": "providerID",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          },
+          {
+            "in": "path",
+            "name": "accountID",
+            "schema": {
+              "type": "string"
+            },
+            "required": true
+          }
+        ],
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.auth.removeAccount({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/auth/{providerID}": {
       "put": {
         "operationId": "auth.set",
@@ -3714,6 +3886,24 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The target run is no longer accepting instructions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ]
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -3794,6 +3984,25 @@
                         }
                       ]
                     }
+                  },
+                  "steering": {
+                    "type": "object",
+                    "properties": {
+                      "runID": {
+                        "type": "string"
+                      },
+                      "priority": {
+                        "type": "string",
+                        "enum": [
+                          "normal",
+                          "urgent"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "runID",
+                      "priority"
+                    ]
                   }
                 },
                 "required": [
@@ -9624,6 +9833,181 @@
         ]
       }
     },
+    "/research/server/probe": {
+      "get": {
+        "operationId": "research.server.probeSupport",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "directory",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "summary": "Get remote server probe support",
+        "description": "Report backend probe support without loading SSH modules or connecting to any server.",
+        "responses": {
+          "200": {
+            "description": "Probe support on this backend",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "supported"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.research.server.probeSupport({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/research/server/{serverId}/probe": {
+      "post": {
+        "operationId": "research.server.probe",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "directory",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "serverId",
+            "required": true
+          }
+        ],
+        "summary": "Probe a remote server from Windows",
+        "description": "Check DNS, SSH authentication, SFTP readiness, bash, and screen. PTY and forwarding are not tested.",
+        "responses": {
+          "200": {
+            "description": "Probe stages, or supported:false on non-Windows backends",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "supported": {
+                      "type": "boolean"
+                    },
+                    "ok": {
+                      "anyOf": [
+                        {
+                          "type": "boolean"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "stages": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "name": {
+                            "type": "string",
+                            "enum": [
+                              "config",
+                              "dns",
+                              "ssh",
+                              "sftp",
+                              "bash",
+                              "screen",
+                              "pty",
+                              "forward"
+                            ]
+                          },
+                          "status": {
+                            "type": "string",
+                            "enum": [
+                              "passed",
+                              "failed",
+                              "untested"
+                            ]
+                          },
+                          "message": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "name",
+                          "status",
+                          "message"
+                        ]
+                      }
+                    }
+                  },
+                  "required": [
+                    "supported",
+                    "ok",
+                    "stages"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.research.server.probe({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/research/server": {
       "get": {
         "operationId": "research.server.list",
@@ -13344,6 +13728,9 @@
                 "child_failed",
                 "child_waiting",
                 "child_progress",
+                "child_attention",
+                "child_milestone",
+                "parent_instruction",
                 "remote_task_terminal",
                 "session_remote_task_terminal",
                 "scheduled_task_due",
@@ -13361,6 +13748,20 @@
               "type": "integer",
               "exclusiveMinimum": 0,
               "maximum": 1000
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "run",
+            "schema": {
+              "type": "string"
             }
           },
           {
@@ -13400,6 +13801,363 @@
           {
             "lang": "js",
             "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.collab.agent.messages({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/collab/agent/{agentId}/runs": {
+      "get": {
+        "operationId": "collab.agent.runs",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "directory",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "agentId",
+            "required": true
+          }
+        ],
+        "summary": "Recent delegation history, current progress and run controls",
+        "responses": {
+          "200": {
+            "description": "Run history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "runs": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CollabRun"
+                      }
+                    },
+                    "progress": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/components/schemas/CollabMessage"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "runs",
+                    "progress"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.collab.agent.runs({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/collab/agent/{agentId}/steer": {
+      "post": {
+        "operationId": "collab.agent.steer",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "directory",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "agentId",
+            "required": true
+          }
+        ],
+        "summary": "Queue human guidance for a specific delegated run",
+        "responses": {
+          "200": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "agent_id": {
+                      "type": "string"
+                    },
+                    "run_id": {
+                      "type": "string"
+                    },
+                    "message_id": {
+                      "type": "string"
+                    },
+                    "delivery": {
+                      "type": "string",
+                      "const": "queued"
+                    },
+                    "agent_status": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "agent_id",
+                    "run_id",
+                    "message_id",
+                    "delivery",
+                    "agent_status"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Run changed or not controllable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "runId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "parentId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "message": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 16384
+                  },
+                  "priority": {
+                    "type": "string",
+                    "enum": [
+                      "normal",
+                      "urgent"
+                    ]
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128
+                  }
+                },
+                "required": [
+                  "runId",
+                  "parentId",
+                  "generation",
+                  "message"
+                ]
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.collab.agent.steer({\n  ...\n})"
+          }
+        ]
+      }
+    },
+    "/collab/agent/{agentId}/pause": {
+      "post": {
+        "operationId": "collab.agent.pause",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "directory",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "workspace",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "agentId",
+            "required": true
+          }
+        ],
+        "summary": "Pause or release a delegated run at a safe checkpoint",
+        "responses": {
+          "200": {
+            "description": "Updated run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollabRun"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Bad request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BadRequestError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotFoundError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Run changed or not controllable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "message": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "message"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "runId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "parentId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "generation": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "paused": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "runId",
+                  "parentId",
+                  "generation",
+                  "paused"
+                ]
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.collab.agent.pause({\n  ...\n})"
           }
         ]
       }
@@ -14236,6 +14994,10 @@
                   },
                   "code": {
                     "description": "OAuth authorization code",
+                    "type": "string"
+                  },
+                  "flow": {
+                    "description": "OAuth authorization flow ID",
                     "type": "string"
                   }
                 },
@@ -17516,6 +18278,13 @@
             "type": "string",
             "const": "user"
           },
+          "clientMessageID": {
+            "type": "string",
+            "pattern": "^msg.*"
+          },
+          "initialPartCount": {
+            "type": "number"
+          },
           "time": {
             "type": "object",
             "properties": {
@@ -18914,6 +19683,8 @@
               "child_failed",
               "child_waiting",
               "child_progress",
+              "child_attention",
+              "child_milestone",
               "remote_task_terminal",
               "scheduled_task_due",
               "cancel",
@@ -18952,6 +19723,61 @@
           "kind",
           "headline",
           "body"
+        ]
+      },
+      "CollabInstructionPart": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "messageID": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "const": "collab_instruction"
+          },
+          "instructionID": {
+            "type": "string"
+          },
+          "sender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "runID": {
+            "type": "string"
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "normal",
+              "urgent"
+            ]
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "sessionID",
+          "messageID",
+          "type",
+          "instructionID",
+          "sender",
+          "runID",
+          "priority",
+          "text"
         ]
       },
       "Part": {
@@ -18994,6 +19820,9 @@
           },
           {
             "$ref": "#/components/schemas/CollabReturnPart"
+          },
+          {
+            "$ref": "#/components/schemas/CollabInstructionPart"
           }
         ]
       },
@@ -19129,6 +19958,38 @@
           },
           "detach_on_terminal": {
             "type": "boolean"
+          },
+          "supervision": {
+            "type": "object",
+            "properties": {
+              "mode": {
+                "type": "string",
+                "enum": [
+                  "passive",
+                  "milestone",
+                  "active"
+                ]
+              },
+              "min_interval_ms": {
+                "type": "integer",
+                "minimum": 1000,
+                "maximum": 9007199254740991
+              },
+              "max_wakes_per_run": {
+                "type": "integer",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991
+              },
+              "notify_on_stall": {
+                "type": "boolean"
+              },
+              "notify_on_error": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "mode"
+            ]
           }
         }
       },
@@ -19617,6 +20478,9 @@
                   "child_failed",
                   "child_waiting",
                   "child_progress",
+                  "child_attention",
+                  "child_milestone",
+                  "parent_instruction",
                   "remote_task_terminal",
                   "session_remote_task_terminal",
                   "scheduled_task_due",
@@ -19663,6 +20527,9 @@
                   "child_failed",
                   "child_waiting",
                   "child_progress",
+                  "child_attention",
+                  "child_milestone",
+                  "parent_instruction",
                   "remote_task_terminal",
                   "session_remote_task_terminal",
                   "scheduled_task_due",
@@ -19677,6 +20544,79 @@
               "messageId",
               "recipientAgentId",
               "kind"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "properties"
+        ]
+      },
+      "Event.collab.run.control": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "collab.run.control"
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "action": {
+                "type": "string",
+                "enum": [
+                  "urgent",
+                  "pause",
+                  "unpause"
+                ]
+              }
+            },
+            "required": [
+              "agentId",
+              "runId",
+              "action"
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "properties"
+        ]
+      },
+      "Event.collab.message.injected": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "collab.message.injected"
+          },
+          "properties": {
+            "type": "object",
+            "properties": {
+              "agentId": {
+                "type": "string"
+              },
+              "runId": {
+                "type": "string"
+              },
+              "messageId": {
+                "type": "string"
+              },
+              "deliveryId": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "agentId",
+              "runId",
+              "messageId",
+              "deliveryId"
             ]
           }
         },
@@ -19845,6 +20785,21 @@
                 "type": "string",
                 "const": "retry"
               },
+              "steering": {
+                "type": "object",
+                "properties": {
+                  "runID": {
+                    "type": "string"
+                  },
+                  "pending": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "runID",
+                  "pending"
+                ]
+              },
               "attempt": {
                 "type": "number"
               },
@@ -19868,6 +20823,21 @@
               "type": {
                 "type": "string",
                 "const": "busy"
+              },
+              "steering": {
+                "type": "object",
+                "properties": {
+                  "runID": {
+                    "type": "string"
+                  },
+                  "pending": {
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "runID",
+                  "pending"
+                ]
               }
             },
             "required": [
@@ -20625,8 +21595,7 @@
           "command",
           "args",
           "cwd",
-          "status",
-          "pid"
+          "status"
         ]
       },
       "Event.pty.created": {
@@ -21455,6 +22424,12 @@
           },
           {
             "$ref": "#/components/schemas/Event.collab.message.consumed"
+          },
+          {
+            "$ref": "#/components/schemas/Event.collab.run.control"
+          },
+          {
+            "$ref": "#/components/schemas/Event.collab.message.injected"
           },
           {
             "$ref": "#/components/schemas/Event.collab.root.drive_ended"
@@ -22721,6 +23696,48 @@
           "success"
         ]
       },
+      "AuthAccount": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "active"
+        ]
+      },
+      "NotFoundError": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "const": "NotFoundError"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "message"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "data"
+        ]
+      },
       "OAuth": {
         "type": "object",
         "properties": {
@@ -22738,6 +23755,9 @@
             "type": "number"
           },
           "accountId": {
+            "type": "string"
+          },
+          "email": {
             "type": "string"
           },
           "enterpriseUrl": {
@@ -22798,30 +23818,6 @@
           {
             "$ref": "#/components/schemas/WellKnownAuth"
           }
-        ]
-      },
-      "NotFoundError": {
-        "type": "object",
-        "properties": {
-          "name": {
-            "type": "string",
-            "const": "NotFoundError"
-          },
-          "data": {
-            "type": "object",
-            "properties": {
-              "message": {
-                "type": "string"
-              }
-            },
-            "required": [
-              "message"
-            ]
-          }
-        },
-        "required": [
-          "name",
-          "data"
         ]
       },
       "Model": {
@@ -23652,6 +24648,8 @@
               "child_failed",
               "child_waiting",
               "child_progress",
+              "child_attention",
+              "child_milestone",
               "remote_task_terminal",
               "scheduled_task_due",
               "cancel",
@@ -23754,6 +24752,56 @@
               }
             ]
           },
+          "sender_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "recipient_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delivery_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "time_injected": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "run_id": {
             "anyOf": [
               {
@@ -23771,6 +24819,9 @@
               "child_failed",
               "child_waiting",
               "child_progress",
+              "child_attention",
+              "child_milestone",
+              "parent_instruction",
               "remote_task_terminal",
               "session_remote_task_terminal",
               "scheduled_task_due",
@@ -23811,6 +24862,11 @@
           "id",
           "recipient_agent_id",
           "sender_agent_id",
+          "sender_run_id",
+          "recipient_run_id",
+          "delivery_id",
+          "time_injected",
+          "step_id",
           "run_id",
           "kind",
           "payload",
@@ -23836,6 +24892,109 @@
         "required": [
           "agent_id",
           "messages"
+        ]
+      },
+      "CollabRun": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "agent_id": {
+            "type": "string"
+          },
+          "parent_agent_id": {
+            "type": "string"
+          },
+          "parent_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "binding": {
+            "type": "string",
+            "enum": [
+              "spawned",
+              "leased",
+              "attached"
+            ]
+          },
+          "initiator": {
+            "type": "string",
+            "enum": [
+              "human",
+              "agent"
+            ]
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "idle",
+              "pending",
+              "running",
+              "blocked_on_children",
+              "waiting_interaction",
+              "completed",
+              "failed",
+              "canceled"
+            ]
+          },
+          "time_started": {
+            "type": "number"
+          },
+          "time_ended": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "steps": {
+            "type": "number"
+          },
+          "tokens": {
+            "type": "number"
+          },
+          "cost": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "agent_id",
+          "parent_agent_id",
+          "parent_run_id",
+          "binding",
+          "initiator",
+          "paused",
+          "status",
+          "time_started",
+          "time_ended",
+          "summary",
+          "steps",
+          "tokens",
+          "cost"
         ]
       },
       "CollabSessionAgentResponse": {
@@ -23930,12 +25089,16 @@
           },
           "instructions": {
             "type": "string"
+          },
+          "flow": {
+            "type": "string"
           }
         },
         "required": [
           "url",
           "method",
-          "instructions"
+          "instructions",
+          "flow"
         ]
       },
       "RemoteSession": {
