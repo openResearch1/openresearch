@@ -2603,6 +2603,66 @@ export const ResearchRoutes = new Hono()
   )
   // ── Remote Server CRUD ──
   .get(
+    "/server/probe",
+    describeRoute({
+      summary: "Get remote server probe support",
+      description: "Report backend probe support without loading SSH modules or connecting to any server.",
+      operationId: "research.server.probeSupport",
+      responses: {
+        200: {
+          description: "Probe support on this backend",
+          content: { "application/json": { schema: resolver(z.object({ supported: z.boolean() })) } },
+        },
+      },
+    }),
+    (c) => c.json({ supported: process.platform === "win32" }),
+  )
+  .post(
+    "/server/:serverId/probe",
+    describeRoute({
+      summary: "Probe a remote server from Windows",
+      description:
+        "Check DNS, SSH authentication, SFTP readiness, bash, and screen. PTY and forwarding are not tested.",
+      operationId: "research.server.probe",
+      responses: {
+        200: {
+          description: "Probe stages, or supported:false on non-Windows backends",
+          content: {
+            "application/json": {
+              schema: resolver(
+                z.object({
+                  supported: z.boolean(),
+                  ok: z.boolean().nullable(),
+                  stages: z.array(
+                    z.object({
+                      name: z.enum(["config", "dns", "ssh", "sftp", "bash", "screen", "pty", "forward"]),
+                      status: z.enum(["passed", "failed", "untested"]),
+                      message: z.string(),
+                    }),
+                  ),
+                }),
+              ),
+            },
+          },
+        },
+        ...errors(400, 404),
+      },
+    }),
+    async (c) => {
+      if (process.platform !== "win32") return c.json({ supported: false, ok: null, stages: [] })
+      const row = Database.use((db) =>
+        db.select().from(RemoteServerTable).where(eq(RemoteServerTable.id, c.req.param("serverId"))).get(),
+      )
+      if (!row) return c.json({ success: false, message: "Server not found" }, 404)
+      const config = await Promise.resolve()
+        .then(() => normalizeRemoteServerConfig(RemoteServerInputSchema.parse(JSON.parse(row.config))))
+        .catch(() => undefined)
+      if (!config) return c.json({ success: false, message: "Invalid saved server configuration" }, 400)
+      const { probe } = await import("@/research/windows/probe")
+      return c.json(await probe(config, { signal: c.req.raw.signal }))
+    },
+  )
+  .get(
     "/server",
     describeRoute({
       summary: "List all remote servers",

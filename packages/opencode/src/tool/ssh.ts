@@ -84,6 +84,31 @@ export const SshTool = Tool.define("ssh", {
       command,
     })
 
+    if (process.platform === "win32") {
+      const transport = await import("../research/windows/client")
+      let output = ""
+      const metadata = () => ({
+        output: output.length > 30_000 ? output.slice(0, 30_000) + "\n\n..." : output,
+        description: params.description,
+        server: label,
+        ...trace,
+      })
+      ctx.metadata({ metadata: metadata() })
+      const result = await transport.exec(cfg, command, {
+        timeout,
+        signal: ctx.abort,
+        onData(chunk) {
+          output = (output + chunk).slice(-4 * 1024 * 1024)
+          ctx.metadata({ metadata: metadata() })
+        },
+      })
+      return {
+        title: `SSH ${label}`,
+        metadata: { ...metadata(), exit: result.code },
+        output: result.output,
+      }
+    }
+
     const batch = cfg.password ? [] : ["-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0"]
     const sshArgs =
       cfg.mode === "ssh_config"

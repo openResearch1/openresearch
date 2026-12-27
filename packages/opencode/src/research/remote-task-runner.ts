@@ -69,6 +69,13 @@ ${tag}`
 }
 
 async function exec(server: RemoteServerConfig, script: string, timeout = 120000) {
+  if (process.platform === "win32") {
+    const transport = await import("./windows/client")
+    const result = await transport.exec(server, "bash -s", { stdin: script, timeout })
+    // Inspection status markers must not be parsed after truncating the response.
+    if (result.truncated) return { ok: false, code: 1, output: "SSH task response exceeded the output limit; task state is unknown" }
+    return result
+  }
   const command = wrapRemoteScript(server, script)
   log.info("remote exec", { server: remoteServerLabel(server), command })
   const proc = spawn("bash", ["-lc", command], {

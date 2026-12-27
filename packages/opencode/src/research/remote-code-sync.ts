@@ -111,6 +111,10 @@ export async function syncCodeToRemote(input: {
   delete?: boolean
   timeout?: number
 }) {
+  if (process.platform === "win32") {
+    const transport = await import("./windows/sync")
+    return transport.sync(input)
+  }
   const dir = path.resolve(input.codePath)
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`code path is not a directory: ${dir}`)
 

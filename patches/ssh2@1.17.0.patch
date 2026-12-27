@@ -1,0 +1,57 @@
+diff --git a/lib/agent.js b/lib/agent.js
+--- a/lib/agent.js
++++ b/lib/agent.js
+@@ -3,7 +3,7 @@
+ const { Socket } = require('net');
+ const { Duplex } = require('stream');
+ const { resolve } = require('path');
+-const { readFile } = require('fs');
++const { existsSync, readFile } = require('fs');
+ const { execFile, spawn } = require('child_process');
+ 
+ const { isParsedKey, parseKey } = require('./protocol/keyParser.js');
+@@ -245,6 +245,13 @@
+ 
+   return class PageantAgent extends OpenSSHAgent {
+     getStream(cb) {
++      // Standalone builds do not ship the external Pageant helper.
++      if (!existsSync(EXEPATH)) {
++        return cb(new Error(
++          'Pageant is unavailable: pagent.exe is not bundled. '
++          + 'Use an OpenSSH agent instead.'
++        ));
++      }
+       cb(null, new PageantSocket());
+     }
+   };
+diff --git a/lib/protocol/constants.js b/lib/protocol/constants.js
+--- a/lib/protocol/constants.js
++++ b/lib/protocol/constants.js
+@@ -2,10 +2,8 @@
+ 
+ const crypto = require('crypto');
+ 
++// Keep standalone/cross-compiled builds independent of native cpu-features.
+ let cpuInfo;
+-try {
+-  cpuInfo = require('cpu-features')();
+-} catch {}
+ 
+ const { bindingAvailable, CIPHER_INFO, MAC_INFO } = require('./crypto.js');
+ 
+diff --git a/lib/protocol/crypto.js b/lib/protocol/crypto.js
+--- a/lib/protocol/crypto.js
++++ b/lib/protocol/crypto.js
+@@ -26,11 +26,7 @@
+ let AESGCMDecipher;
+ let ChaChaPolyDecipher;
+ let GenericDecipher;
+-try {
+-  binding = require('./crypto/build/Release/sshcrypto.node');
+-  ({ AESGCMCipher, ChaChaPolyCipher, GenericCipher,
+-     AESGCMDecipher, ChaChaPolyDecipher, GenericDecipher } = binding);
+-} catch {}
++// Use the JS fallback: NAN addons are not portable across Bun build targets.
+ 
+ const CIPHER_STREAM = 1 << 0;
+ const CIPHER_INFO = (() => {

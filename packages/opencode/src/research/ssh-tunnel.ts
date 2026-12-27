@@ -167,6 +167,10 @@ export function tunnelEnv(server: RemoteServerConfig) {
 }
 
 export async function ensureTunnel(server: RemoteServerConfig) {
+  if (process.platform === "win32") {
+    const transport = await import("./windows/instance")
+    return transport.ensure(server)
+  }
   const vars = env(server)
   if (!vars) return { enabled: false as const }
   const id = key(server)

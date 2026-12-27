@@ -88,18 +88,30 @@ if (!(await Filesystem.exists(marker))) {
 }
 
 // Health check: verify required system tools
-function healthCheck() {
+async function healthCheck() {
   const tools: { name: string; commands: string[] }[] = [
     { name: "Python", commands: ["python3", "python"] },
     { name: "Git", commands: ["git"] },
-    { name: "SSH", commands: ["ssh"] },
-    { name: "sshpass", commands: ["sshpass"] },
-    { name: "rsync", commands: ["rsync"] },
+    ...(process.platform === "win32"
+      ? []
+      : [
+          { name: "SSH", commands: ["ssh"] },
+          { name: "sshpass", commands: ["sshpass"] },
+          { name: "rsync", commands: ["rsync"] },
+        ]),
     { name: "conda", commands: ["conda"] },
   ]
 
   const missing: string[] = []
   const found: string[] = []
+
+  if (process.platform === "win32") {
+    const ready = await import("ssh2").then(
+      (ssh) => typeof ssh.Client === "function",
+      () => false,
+    )
+    ;(ready ? found : missing).push("Windows SSH/SFTP backend (ssh2)")
+  }
 
   for (const tool of tools) {
     const resolved = tool.commands.some((cmd) => which(cmd) !== null)
@@ -147,7 +159,7 @@ const server = Server.listen({ hostname, port })
 UI.empty()
 UI.println(UI.logo("  "))
 
-healthCheck()
+await healthCheck()
 
 function getNetworkIPs() {
   const nets = networkInterfaces()

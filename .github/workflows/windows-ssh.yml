@@ -1,0 +1,36 @@
+name: windows-ssh
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: packages/opencode
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: ./.github/actions/setup-bun
+
+      - name: Require native Windows
+        run: bun -e 'if (process.platform !== "win32") throw new Error("Native Windows required")'
+
+      # Includes windows-routing.test.ts for production SshTool, task, Pty, sync, and tunnel entrypoints.
+      - name: Run Windows SSH tests
+        run: bun test --timeout 30000 windows-
+
+      # Compile the core backend, not the full app; run with empty PATH and no adjacent node_modules.
+      - name: Compile and run standalone SSH smoke
+        run: bun run script/check-windows-ssh.ts

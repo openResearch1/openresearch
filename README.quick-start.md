@@ -22,6 +22,18 @@
 - rsync：高效同步本地和远程代码、资源，只传变化部分
 - conda：管理本地资源下载环境
 
+### Windows Backend
+
+On Windows, the bundled `ssh2` backend handles remote SSH and SFTP without local `ssh`, `sshpass`, or `rsync` executables. The startup health check only verifies that `ssh2` can load; it needs no server credentials or network access. Python, Git, and conda checks remain unchanged.
+
+Common SSH configurations are supported: `Host` patterns, `HostName`, `User`, `Port`, `Include`, ordinary `IdentityFile` keys, OpenSSH agents, `ProxyJump`, and explicitly configured `ProxyCommand` executables. This is not full OpenSSH compatibility: `Match exec`, certificates/security keys, hostname canonicalization, and unsupported active directives are rejected. `ProxyCommand` programs must be installed and discoverable on Windows; shell operators require an explicit shell. Unlock encrypted keys in an OpenSSH agent (the login password is not a key passphrase). Pageant requires the external `pagent.exe` helper, which is not bundled in standalone builds; use the Windows OpenSSH agent instead. The backend retains the existing permissive host-key policy, not OpenSSH `known_hosts` verification.
+
+In **Servers**, creating, editing, or mirroring a server triggers a bounded connection probe after saving. Results show SSH configuration, DNS, authentication, SFTP readiness, and remote `bash` / `screen` availability. The remote Linux host needs SSH with SFTP enabled, bash, and screen. A failed probe does not undo the save; use **Probe** to retry after fixing the connection. PTY, forwarding, and SFTP write access are not tested, and no screen session is started. Probes do not run at startup or automatically for imported servers. Linux and macOS backends do not run these probes.
+
+Capability checks and probes use the configured backend authentication and desktop transport, including Unicode project paths. If capability detection fails, **Retry support check** retries only that lightweight check; it does not connect to remote servers or treat a connection/authentication failure as an unsupported platform.
+
+Windows synchronization preserves exclusions, optional deletion, file timestamps, and representable relative symlinks. It skips files with matching size/mtime and uploads changed files in full (not rsync block-level deltas). It preserves existing remote permissions; new files default to `0644` and new directories retain server-created permissions. Windows drive/UNC symlink targets are rejected. SFTP cannot preserve symlink timestamps or offer a whole-directory atomic transaction; interrupted uploads may leave reported staging/recovery paths. Linux/macOS continue using their original `ssh`, `sshpass`, and `rsync` paths unchanged, including when a Windows browser connects to a Linux/WSL backend.
+
 ## 2. 创建研究项目
 
 在首页点击 **Open project**。

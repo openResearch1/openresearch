@@ -50,7 +50,7 @@ export namespace Pty {
       args: z.array(z.string()),
       cwd: z.string(),
       status: z.enum(["running", "exited"]),
-      pid: z.number(),
+      pid: z.number().optional(),
       type: z.enum(["local", "remote"]).optional(),
       remote_server_id: z.string().optional(),
       remote_label: z.string().optional(),
@@ -104,7 +104,7 @@ export namespace Pty {
 
   interface ActiveSession {
     info: Info
-    process: IPty
+    process: Pick<IPty, "onData" | "onExit" | "write" | "resize" | "kill"> & { pid?: number }
     buffer: string
     bufferCursor: number
     cursor: number
@@ -150,12 +150,12 @@ export namespace Pty {
     type?: "local" | "remote"
     remoteServerId?: string
     remoteLabel?: string
+    process?: ActiveSession["process"]
   }) {
     const id = Identifier.create("pty", false)
     log.info("creating session", { id, cmd: input.publicCommand ?? input.command, args: input.publicArgs ?? input.args, cwd: input.cwd })
 
-    const spawn = await pty()
-    const ptyProcess = spawn(input.command, input.args, {
+    const ptyProcess = input.process ?? (await pty())(input.command, input.args, {
       name: "xterm-256color",
       cwd: input.cwd,
       env: input.env,
@@ -263,6 +263,20 @@ export namespace Pty {
 
     const cfg = normalizeRemoteServerConfig(JSON.parse(row.config))
     const label = remoteServerLabel(cfg)
+    if (process.platform === "win32") {
+      const transport = await import("../research/windows/shell")
+      return createSession({
+        command: "ssh",
+        args: [],
+        cwd: Instance.directory,
+        env: {},
+        title: input.title || `SSH ${label}`,
+        type: "remote",
+        remoteServerId: input.serverId,
+        remoteLabel: label,
+        process: await transport.shell(cfg),
+      })
+    }
     const ssh =
       cfg.mode === "ssh_config"
         ? [

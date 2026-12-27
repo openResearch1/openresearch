@@ -23,7 +23,10 @@ describe("tool.ssh", () => {
     expect(schema.required).toContain("server")
     expect(schema.required).toContain("description")
   })
+})
 
+// These fixtures exercise OpenSSH/sshpass argv via POSIX scripts, not the Windows library backend.
+describe.skipIf(process.platform === "win32")("tool.ssh legacy subprocess transport", () => {
   test("accepts server as JSON string", async () => {
     await using tmp = await tmpdir({
       init: async (dir) => {
